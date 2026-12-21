@@ -7,6 +7,8 @@ Follow-up (2026-10-06): the sample name defaults to Au(111), the file name to
 like 2026-10-03 in E:/ (data_root in the config), which can be older than
 today; without such a folder, in the current directory. Font and layout a bit
 bigger.
+Follow-up (2026-12-21): the default labels are "added with the default values at
+the beginning of creating a new sample".
 """
 
 import argparse
@@ -20,7 +22,7 @@ from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 from app import MainWindow, SampleDialog
 from backend import Nanonis, Simulator
 from config import CONFIG_PATH, load_config
-from history import HistoryFile
+from history import HistoryFile, Labels, default_labels
 
 FILE_FILTER = "cartographer history (*.jsonl)"
 DEFAULT_SAMPLE_NAME = "Au(111)"
@@ -72,6 +74,7 @@ def create_history(folder, path=None):
 
     history = HistoryFile(path)
     history.append(sample)
+    history.append(Labels(labels=default_labels()))
     return history
 
 

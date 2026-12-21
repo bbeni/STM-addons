@@ -11,13 +11,17 @@ surface is at the height of the closest earlier approach.
 The state after event i is defined as the replay of events 0..i of the
 arranged timeline. Nothing else is stored, so the history file is the single
 source of truth.
+Follow-up (2026-12-21): labels are part of the state, so looking back shows the
+labels of then; the surface is fitted as a plane through the approaches.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+import numpy as np
 
 from history import (
     DELETABLE, INSERTABLE, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    Delete, Move, MoveStop, NSTEPS_MAX, OnSample, Sample, SessionStart,
+    Delete, Label, Labels, Move, MoveStop, NSTEPS_MAX, OnSample, Sample, SessionStart, default_labels,
 )
 
 # direction -> (axis, sign)
@@ -89,6 +93,7 @@ class State:
     # (start, end) of every x/y move by seq, so crashes and stops can refer back
     move_lines: dict = field(default_factory=dict)
     last_move: Move = None
+    labels: list = field(default_factory=default_labels)
 
     @property
     def xy_nm(self):
@@ -198,6 +203,9 @@ def apply(state, event):
             state.crashes.append(CrashLine(event.seq, event.move_seq, start_nm, end_nm,
                                            event.radius_nm, event.note))
 
+        case Labels():
+            state.labels = [replace(label) for label in event.labels]
+
         case OnSample():
             state.on_sample = event.on_sample
             if state.visits:
@@ -210,6 +218,12 @@ def apply(state, event):
 
         case _:
             raise ValueError(f"cannot replay event {event!r}")
+
+
+def label_lookup(state):
+    """Label of each id; a tag nobody defined (hand-edited file) still shows, in black."""
+    labels = {label.id: label for label in state.labels}
+    return lambda tag: labels.get(tag) or Label(tag, tag)
 
 
 def closest_known_approach(approaches, here):
@@ -262,3 +276,77 @@ def path_to(current, target):
             moves.append((direction, min(nsteps, NSTEPS_MAX)))
             nsteps -= NSTEPS_MAX
     return moves
+
+
+def bundles(events):
+    """Index ranges of the timeline as listed: moves in a row in the same
+    direction with the same amplitude and frequency, each maybe stopped early,
+    form one bundle; every other event stands alone.
+
+    Intent (prompt, 2026-12-21): "similar steps in (like z+ 100 steps then z+ 10
+    steps at the same VOLTAGE and FREQENCY) get bundled visually together (as
+    z+ 110) in the history." Display only: the file keeps every move.
+    """
+    def similar(a, b):
+        return (a.direction, a.amplitude_V, a.frequency_Hz) == (b.direction, b.amplitude_V, b.frequency_Hz)
+
+    groups = []
+    start = 0
+    while start < len(events):
+        end = start + 1
+        if isinstance(events[start], Move):
+            while end < len(events) and (
+                    (isinstance(events[end], MoveStop) and isinstance(events[end - 1], Move))
+                    or (isinstance(events[end], Move) and similar(events[end], events[start]))):
+                end += 1
+        nmoves = sum(isinstance(e, Move) for e in events[start:end])
+        groups += [range(start, end)] if nmoves > 1 else [range(i, i + 1) for i in range(start, end)]
+        start = end
+    return groups
+
+
+def bundle_steps(events):
+    """Steps done by a bundle of moves: a stop replaces the commanded steps of its move."""
+    nsteps = 0
+    for event in events:
+        if isinstance(event, Move):
+            nsteps += event.nsteps
+            last = event
+        elif isinstance(event, MoveStop):
+            nsteps += event.nsteps_done - last.nsteps
+    return nsteps
+
+
+@dataclass
+class Surface:
+    """The plane z = slope_x * x + slope_y * y + offset through the approaches
+    on the sample. With one approach it is flat, with several on a line it only
+    tilts along that line."""
+    slope_x: float
+    slope_y: float
+    offset_nm: float
+    napproaches: int
+    tilt_known: bool  # the approaches span an area, not just a point or a line
+
+    def z_nm(self, x_nm, y_nm):
+        return self.slope_x * x_nm + self.slope_y * y_nm + self.offset_nm
+
+
+def surface_fit(approaches):
+    """Least-squares plane through the finished approaches on the sample whose
+    height was counted (not assumed); None without any.
+
+    Intent (2026-12-21): a 3D view that shows "the plane of the so far explored
+    sample", and the long-standing wish to map the sample's inclination from z.
+    """
+    points = np.array([(a.x_nm, a.y_nm, a.z_nm) for a in approaches
+                       if a.done and a.on_sample and a.z_nm is not None and not a.z_assumed], dtype=float)
+    if len(points) == 0:
+        return None
+    mean = points.mean(axis=0)
+    centred = points - mean
+    # lstsq gives the smallest slope that fits: none across a line of approaches
+    slopes, _, rank, _ = np.linalg.lstsq(centred[:, :2], centred[:, 2], rcond=None)
+    slope_x, slope_y = (float(v) for v in slopes)
+    return Surface(slope_x, slope_y, float(mean[2] - slope_x * mean[0] - slope_y * mean[1]),
+                   len(points), bool(rank == 2))

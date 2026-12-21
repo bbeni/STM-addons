@@ -17,17 +17,28 @@ annotation, it is inserted at that position." Both are new appended events: a
 `delete` names the event it removes, and an event with `after_seq` belongs
 right after that event. The file stays a complete logbook; timeline.arrange()
 builds the order that is shown and replayed.
+
+Version 3 (prompt, 2026-12-21): "clean, flat, dirty, tip shaped are nice labels
+and should be default. [...] customize those [...] a color, a label, emoji.
+color is default black. [...] customizing these settings is like a history
+element. it is added with the default values at the beginning of creating a new
+sample. [...] we can hide old labels, meaning they still exist but don't show up
+in the UI. make sure to automatically migrate older versions of jsonl files
+seamlessly and keep a file version of course." A `labels` event holds the whole
+set of labels from then on; annotations name labels by their id.
 """
 
 import json
 import os
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 
 FORMAT_NAME = "cartographer-history"
-FORMAT_VERSION = 2
-READABLE_VERSIONS = (1, 2)  # version 1 is version 2 without delete and after_seq
+FORMAT_VERSION = 3
+# Each version only adds to the one before: 1 lacks delete and after_seq, 2 lacks
+# labels. Older files are therefore upgraded by changing their header alone.
+READABLE_VERSIONS = (1, 2, 3)
 
 DIRECTIONS = ("x+", "x-", "y+", "y-", "z+", "z-")
 NSTEPS_MAX = 2**16 - 1  # Nanonis takes the steps of one Motor_StartMove as uint16
@@ -156,6 +167,50 @@ class OnSample(Event):
 
 
 @dataclass
+class Label:
+    """A tag for annotations. id never changes, so annotations keep their label
+    when its name, color or emoji is edited; hidden labels are not offered for
+    new annotations, but stay on the map."""
+
+    id: str
+    name: str
+    color: str = "#000000"
+    emoji: str = ""
+    hidden: bool = False
+
+
+# Histories of versions 1 and 2 have no labels event and are replayed with these:
+# changing them changes how old files look.
+DEFAULT_LABELS = (
+    Label("clean", "clean", "#2ca02c"),
+    Label("flat", "flat", "#17a2b8"),
+    Label("dirty", "dirty", "#8c564b"),
+    Label("tip shaped", "tip shaped", "#9467bd"),
+)
+
+
+def default_labels():
+    return [replace(label) for label in DEFAULT_LABELS]
+
+
+@dataclass
+class Labels(Event):
+    """The labels from now on, all of them (hidden ones too). Written with the
+    defaults when a history is created, and again after each customization."""
+
+    type = "labels"
+    labels: list
+
+    def __post_init__(self):
+        self.labels = [label if isinstance(label, Label) else Label(**label) for label in self.labels]
+        ids = [label.id for label in self.labels]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"label ids must be unique: {ids}")
+        if not all(label.id and label.name.strip() for label in self.labels):
+            raise ValueError("every label needs an id and a name")
+
+
+@dataclass
 class Delete(Event):
     """Removes event target_seq from the timeline, e.g. a wrong annotation.
     The deleted line stays in the file."""
@@ -166,7 +221,7 @@ class Delete(Event):
 
 EVENT_TYPES = {cls.type: cls for cls in (
     Sample, SessionStart, Move, MoveStop, ApproachStart, ApproachStop,
-    ApproachSteps, Annotate, Crash, OnSample, Delete,
+    ApproachSteps, Annotate, Crash, OnSample, Labels, Delete,
 )}
 
 # Remarks can be deleted or added at an earlier point. What the motors did
@@ -204,20 +259,23 @@ class HistoryError(Exception):
     pass
 
 
-def read_history(path):
-    """Return the list of events stored in a history file."""
+def read_header(path):
     lines = Path(path).read_text(encoding="utf-8").splitlines()
     if not lines:
         raise HistoryError(f"{path}: empty file, header missing")
-
     header = json.loads(lines[0])
     if header.get("format") != FORMAT_NAME:
         raise HistoryError(f"{path}: not a {FORMAT_NAME} file")
     if header.get("version") not in READABLE_VERSIONS:
         raise HistoryError(
             f"{path}: format version {header.get('version')} not supported "
-            f"(this program reads version {FORMAT_VERSION})")
+            f"(this program reads up to version {FORMAT_VERSION})")
+    return header, lines
 
+
+def read_history(path):
+    """Return the list of events stored in a history file."""
+    _, lines = read_header(path)
     events = []
     for line_number, line in enumerate(lines[1:], start=2):
         if not line.strip():
@@ -232,12 +290,36 @@ def read_history(path):
     return events
 
 
+def upgrade(path):
+    """Bring an older history file to FORMAT_VERSION, in place. Only the header
+    changes (see READABLE_VERSIONS); it notes each upgrade. Returns the version
+    the file had."""
+    header, lines = read_header(path)
+    version = header["version"]
+    if version == FORMAT_VERSION:
+        return version
+    read_history(path)  # never touch a file that does not read cleanly
+    header["version"] = FORMAT_VERSION
+    header.setdefault("upgrades", []).append({"from": version, "to": FORMAT_VERSION, "time": now()})
+    text = "\n".join([json.dumps(header, ensure_ascii=False)] + lines[1:]) + "\n"
+    # a whole new file, swapped in at once: a crash leaves the old or the new one
+    temporary = path.with_name(path.name + ".upgrading")
+    with temporary.open("w", encoding="utf-8") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temporary, path)
+    return version
+
+
 class HistoryFile:
-    """Open (or create) a history file and append events to it."""
+    """Open (or create) a history file and append events to it. An older file
+    is upgraded to the current version when it is opened."""
 
     def __init__(self, path):
         self.path = Path(path)
         if self.path.exists():
+            upgrade(self.path)
             self.events = read_history(self.path)
         else:
             self.events = []

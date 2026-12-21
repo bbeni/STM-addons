@@ -9,6 +9,9 @@ Follow-up (2026-10-06): defaults from the real STM (1 step z+ = 44 nm; 100 steps
 z+ are undone by about 44 steps z-; x and y like z+); map colors and the folder
 with the dated measurement folders are set here too. Keys missing from an older
 config file take their default.
+Follow-up (2026-12-21): "the default radius of annotation should be 500 nm";
+"when approach finished mark that with a black dot"; circle or square
+annotations. The colors of labels moved into the history.
 """
 
 import tomllib
@@ -17,6 +20,7 @@ from pathlib import Path
 from history import DIRECTIONS
 
 CONFIG_PATH = Path(__file__).parent / "config.toml"
+ANNOTATION_SHAPES = ("circle", "square")
 
 DEFAULT_CONFIG = """\
 # cartographer configuration for this STM.
@@ -43,7 +47,7 @@ port = 6501
 
 [defaults]
 nsteps = 100
-radius_nm = 100.0  # effect size of annotations and crashes on the map
+radius_nm = 500.0  # effect size of annotations and crashes on the map
 
 [files]
 # New and opened histories start in the newest folder of data_root named like
@@ -52,6 +56,7 @@ data_root = "E:/"
 
 [map]
 cloud_radius_nm = 2000.0  # how far around an approach the sample (or plate) is shown
+annotation_shape = "circle"  # or "square"; can also be switched in the window
 
 # Colors: names like "gray" or hex codes like "#1f6fb4".
 [colors]
@@ -60,14 +65,12 @@ plate_cloud = "#9aa0a6"   # around approaches off the sample, on the sample plat
 on_sample = "#1f6fb4"     # path on the sample
 off_sample = "#9aa0a6"    # path off the sample
 tip = "#d62728"
-approach = "#e67e00"
+approach = "#e67e00"      # an approach that is running
+approach_done = "#000000" # where an approach finished
 crash = "#d62728"
 plan = "#555555"          # the way back
-clean = "#2ca02c"
-flat = "#17a2b8"
-dirty = "#8c564b"
-"tip shaped" = "#9467bd"
-other = "#7f7f7f"         # notes without a tag
+other = "#7f7f7f"         # notes without a label
+# The colors of the labels (clean, dirty, ...) are set in the window and kept in the history.
 """
 
 
@@ -85,6 +88,8 @@ def load_config(path=CONFIG_PATH):
         raise ValueError(f"{path}: step lengths must be positive")
     if config["approach"]["direction"] not in DIRECTIONS:
         raise ValueError(f"{path}: [approach] direction must be one of {DIRECTIONS}")
+    if config["map"]["annotation_shape"] not in ANNOTATION_SHAPES:
+        raise ValueError(f"{path}: [map] annotation_shape must be one of {ANNOTATION_SHAPES}")
     return config
 
 

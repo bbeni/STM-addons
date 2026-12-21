@@ -6,10 +6,13 @@ from pathlib import Path
 
 from config import DEFAULT_CONFIG, load_config
 from history import (
-    Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash, Delete, HistoryError,
-    HistoryFile, Move, MoveStop, OnSample, Sample, SessionStart, read_history,
+    DEFAULT_LABELS, FORMAT_VERSION, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
+    Delete, HistoryError, HistoryFile, Label, Labels, Move, MoveStop, OnSample, Sample,
+    SessionStart, default_labels, read_history,
 )
-from timeline import Timeline, arrange, path_to, replay
+from timeline import (
+    Approach, Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
+)
 
 STEP_NM = {"x+": 100.0, "x-": 120.0, "y+": 80.0, "y-": 80.0, "z+": 50.0, "z-": 40.0}
 
@@ -55,7 +58,7 @@ class FileFormatTest(TempDirTest):
     def test_header_and_readable_lines(self):
         HistoryFile(self.path).append(move("x+", 10))
         header, line = self.path.read_text().splitlines()
-        self.assertEqual(json.loads(header)["version"], 2)
+        self.assertEqual(json.loads(header)["version"], FORMAT_VERSION)
         self.assertEqual(list(json.loads(line))[:3], ["seq", "time", "type"])
 
     def test_reopen_continues_numbering(self):
@@ -64,8 +67,8 @@ class FileFormatTest(TempDirTest):
         self.assertEqual(event.seq, 1)
 
     def test_rejects_newer_version(self):
-        self.path.write_text(json.dumps({"format": "cartographer-history", "version": 3}) + "\n")
-        with self.assertRaisesRegex(HistoryError, "version 3"):
+        self.path.write_text(json.dumps({"format": "cartographer-history", "version": 4}) + "\n")
+        with self.assertRaisesRegex(HistoryError, "version 4"):
             read_history(self.path)
 
     def test_reads_version_1(self):
@@ -86,6 +89,178 @@ class FileFormatTest(TempDirTest):
     def test_rejects_invalid_move(self):
         with self.assertRaises(ValueError):
             move("xy", 10)
+
+
+V2_EVENTS = (
+    '{"seq": 0, "time": "2026-10-06T18:12:03+02:00", "type": "sample", "name": "Au(111)", "description": ""}\n'
+    '{"seq": 1, "time": "2026-10-06T18:12:10+02:00", "type": "session_start", "step_nm": '
+    '{"x+": 1.0, "x-": 1.0, "y+": 1.0, "y-": 1.0, "z+": 1.0, "z-": 1.0}, "simulated": true}\n'
+    '{"seq": 2, "time": "2026-10-06T18:13:00+02:00", "type": "annotate", "tags": ["dirty"], '
+    '"radius_nm": 100.0, "note": "größer"}\n'
+)
+
+
+class UpgradeTest(TempDirTest):
+    """Intent (2026-12-21): "automatically migrate older versions of jsonl files
+    seamlessly and keep a file version"."""
+
+    def write(self, version, events=V2_EVENTS):
+        header = {"format": "cartographer-history", "version": version, "created": "2026-10-06T18:12:10+02:00"}
+        self.path.write_text(json.dumps(header) + "\n" + events, encoding="utf-8")
+
+    def test_opening_upgrades_the_header_only(self):
+        self.write(2)
+        HistoryFile(self.path)
+        header, *events = self.path.read_text(encoding="utf-8").splitlines(keepends=True)
+        header = json.loads(header)
+        self.assertEqual(header["version"], FORMAT_VERSION)
+        self.assertEqual(header["created"], "2026-10-06T18:12:10+02:00")
+        self.assertEqual([(u["from"], u["to"]) for u in header["upgrades"]], [(2, FORMAT_VERSION)])
+        self.assertEqual("".join(events), V2_EVENTS)
+
+    def test_version_1_upgrades_and_continues(self):
+        self.write(1)
+        history = HistoryFile(self.path)
+        history.append(move("x+", 3))
+        self.assertEqual(len(read_history(self.path)), 4)
+        self.assertEqual(json.loads(self.path.read_text().splitlines()[0])["upgrades"][0]["from"], 1)
+
+    def test_old_files_have_the_default_labels(self):
+        self.write(2)
+        state = replay(arrange(HistoryFile(self.path).events))
+        self.assertEqual(state.labels, list(DEFAULT_LABELS))
+        self.assertEqual(label_lookup(state)("dirty").color, "#8c564b")
+
+    def test_reading_changes_nothing(self):
+        self.write(2)
+        before = self.path.read_bytes()
+        read_history(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_current_version_is_not_rewritten(self):
+        HistoryFile(self.path).append(move("x+", 3))
+        before = self.path.read_bytes()
+        HistoryFile(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_broken_file_is_left_alone(self):
+        self.write(2, V2_EVENTS + '{"seq": 3, "type": "teleport"}\n')
+        before = self.path.read_bytes()
+        with self.assertRaises(HistoryError):
+            HistoryFile(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.path])
+
+
+class ReadmeTest(TempDirTest):
+    def test_example_is_a_valid_history(self):
+        readme = (Path(__file__).parent / "README.md").read_text(encoding="utf-8")
+        example = readme.split("Example:\n\n```\n")[1].split("```")[0]
+        self.path.write_text(example, encoding="utf-8")
+        self.assertEqual(json.loads(example.splitlines()[0])["version"], FORMAT_VERSION)
+        state = replay(arrange(read_history(self.path)))
+        self.assertEqual(state.marks[0].tags, ["clean"])
+
+
+class LabelsTest(TempDirTest):
+    def test_round_trip(self):
+        history = HistoryFile(self.path)
+        labels = default_labels() + [Label("step edge", "step edge", emoji="📐")]
+        labels[2].hidden = True
+        history.append(Labels(labels=labels))
+        self.assertEqual(read_history(self.path), history.events)
+        self.assertIn('"emoji": "📐"', self.path.read_text(encoding="utf-8"))
+
+    def test_new_label_is_black(self):
+        self.assertEqual(Label("x", "x").color, "#000000")
+
+    def test_ids_must_be_unique(self):
+        with self.assertRaisesRegex(ValueError, "unique"):
+            Labels(labels=[Label("a", "a"), Label("a", "b")])
+
+    def test_unknown_label_field_is_rejected(self):
+        self.path.write_text(json.dumps({"format": "cartographer-history", "version": FORMAT_VERSION}) + "\n"
+                             + json.dumps({"seq": 0, "time": "t", "type": "labels",
+                                           "labels": [{"id": "a", "name": "a", "size": 3}]}) + "\n")
+        with self.assertRaisesRegex(HistoryError, ":2:"):
+            read_history(self.path)
+
+    def test_looking_back_shows_the_labels_of_then(self):
+        renamed = default_labels()
+        renamed[2].name = "contaminated"
+        events = [Labels(labels=default_labels()), SessionStart(step_nm=STEP_NM),
+                  Annotate(tags=["dirty"], radius_nm=1.0), Labels(labels=renamed)]
+        for seq, event in enumerate(events):
+            event.seq = seq
+        timeline = Timeline(events)
+        self.assertEqual(label_lookup(timeline.state)("dirty").name, "contaminated")
+        timeline.go_to(3)
+        self.assertEqual(label_lookup(timeline.state)("dirty").name, "dirty")
+        self.assertEqual(timeline.state.marks[0].tags, ["dirty"])
+
+    def test_undefined_tag_still_shows(self):
+        label = label_lookup(replay([]))("typo")
+        self.assertEqual((label.name, label.color), ("typo", "#000000"))
+
+
+class BundleTest(unittest.TestCase):
+    """Intent (2026-12-21): z+ 100 then z+ 10 at the same voltage and frequency show as z+ 110."""
+
+    def groups(self, events):
+        return [list(group) for group in bundles(events)]
+
+    def test_similar_moves_are_bundled(self):
+        events = [move("z+", 100), move("z+", 10), ApproachStart()]
+        self.assertEqual(self.groups(events), [[0, 1], [2]])
+        self.assertEqual(bundle_steps(events[:2]), 110)
+
+    def test_other_voltage_or_direction_is_not_bundled(self):
+        louder = move("z+", 10)
+        louder.amplitude_V = 250.0
+        self.assertEqual(self.groups([move("z+", 100), louder, move("z-", 5)]), [[0], [1], [2]])
+
+    def test_stopped_moves_count_their_steps_done(self):
+        events = [move("x+", 100), MoveStop(nsteps_done=40), move("x+", 100), move("y+", 1)]
+        self.assertEqual(self.groups(events), [[0, 1, 2], [3]])
+        self.assertEqual(bundle_steps(events[:3]), 140)
+
+    def test_single_move_is_not_a_bundle(self):
+        self.assertEqual(self.groups([move("x+", 100), MoveStop(nsteps_done=40), Annotate(tags=[], radius_nm=1)]),
+                         [[0], [1], [2]])
+
+    def test_a_remark_between_ends_the_bundle(self):
+        events = [move("z+", 1), move("z+", 1), Annotate(tags=[], radius_nm=1, note="n"), move("z+", 1)]
+        self.assertEqual(self.groups(events), [[0, 1], [2], [3]])
+
+
+class SurfaceTest(unittest.TestCase):
+    def approach(self, x_nm, y_nm, z_nm, **kwargs):
+        return Approach(0, x_nm, y_nm, kwargs.pop("on_sample", True), done=True, z_nm=z_nm, **kwargs)
+
+    def test_tilted_plane(self):
+        # z = 0.01 x - 0.02 y + 5
+        surface = surface_fit([self.approach(x, y, 0.01 * x - 0.02 * y + 5)
+                               for x, y in ((0, 0), (1000, 0), (0, 1000), (1000, 1000))])
+        self.assertAlmostEqual(surface.slope_x, 0.01)
+        self.assertAlmostEqual(surface.slope_y, -0.02)
+        self.assertAlmostEqual(surface.z_nm(500, 500), 0.01 * 500 - 0.02 * 500 + 5)
+        self.assertTrue(surface.tilt_known)
+
+    def test_one_approach_is_flat(self):
+        surface = surface_fit([self.approach(300, 400, -4000)])
+        self.assertEqual(surface.z_nm(10**6, -10**6), -4000)
+        self.assertFalse(surface.tilt_known)
+
+    def test_approaches_on_a_line_tilt_only_along_it(self):
+        surface = surface_fit([self.approach(0, 0, 0), self.approach(1000, 0, 10)])
+        self.assertAlmostEqual(surface.slope_x, 0.01)
+        self.assertAlmostEqual(surface.slope_y, 0)
+        self.assertFalse(surface.tilt_known)
+
+    def test_only_counted_approaches_on_the_sample(self):
+        self.assertIsNone(surface_fit([self.approach(0, 0, 5, on_sample=False),
+                                       self.approach(0, 0, 5, z_assumed=True),
+                                       self.approach(0, 0, None)]))
 
 
 class ReplayTest(unittest.TestCase):
@@ -246,6 +421,15 @@ class ConfigTest(TempDirTest):
         self.assertEqual(config["step_nm"]["z-"], 1.0)
         self.assertEqual(config["colors"], tomllib.loads(DEFAULT_CONFIG)["colors"])
         self.assertEqual(config["approach"]["direction"], "z-")
+        self.assertEqual(config["defaults"]["radius_nm"], 500.0)
+        self.assertEqual(config["map"]["annotation_shape"], "circle")
+        self.assertEqual(config["colors"]["approach_done"], "#000000")
+
+    def test_annotation_shape_is_checked(self):
+        config_path = Path(self.tmp.name) / "config.toml"
+        config_path.write_text('[map]\nannotation_shape = "hexagon"\n')
+        with self.assertRaisesRegex(ValueError, "annotation_shape"):
+            load_config(config_path)
 
 
 class StartFolderTest(TempDirTest):

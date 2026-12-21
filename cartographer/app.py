@@ -19,31 +19,43 @@ done; the length scale is written out; looking back, a straight line joins
 then and now; a faint blue cloud around the approaches on the sample, a grey
 one around those on the sample plate; history entries can be deleted, and an
 annotation made while looking back is inserted at that point.
+Follow-up (2026-12-21): similar moves in a row are bundled in the timeline (z+
+100 then z+ 10 at the same voltage and frequency show as z+ 110); labels with a
+color, a name and an optional emoji are customized in a panel and recorded in
+the history, old ones can be hidden; annotations as circles or squares,
+switched on the fly; a finished approach is a black dot; a small 3D view left
+of the timeline shows the tip above the plane of the explored sample.
 """
 
 import html
 import math
 import time
+from dataclasses import replace
 
 import pyqtgraph as pg
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import (
-    QBrush, QColor, QFontDatabase, QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPen,
-    QPolygonF, QTransform,
+    QBrush, QColor, QFont, QFontDatabase, QKeySequence, QPainter, QPainterPath, QPainterPathStroker,
+    QPen,
 )
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QGraphicsEllipseItem, QGraphicsItem,
-    QGraphicsPathItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QShortcut,
-    QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QGraphicsItem,
+    QGraphicsPathItem, QGraphicsSimpleTextItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QShortcut,
+    QSizePolicy, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from backend import NanonisError
+from config import ANNOTATION_SHAPES
 from history import (
     DELETABLE, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash, Delete,
-    Move, MoveStop, OnSample, Sample, SessionStart,
+    Label, Labels, Move, MoveStop, OnSample, Sample, SessionStart,
 )
-from timeline import Timeline, arrange, path_to, replay
+from shapes import arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
+from timeline import (
+    Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
+)
+from view3d import View3D
 
 RULES = """\
 <b>The map is only right if cartographer sees every movement.</b>
@@ -54,7 +66,8 @@ from then on.</li>
 <li>Stop with the <b>STOP</b> button of this window.</li>
 <li>When an approach finishes, enter how many z steps it took.</li>
 <li>Press <b>Left the sample</b> / <b>Back on the sample</b> right after the move that crossed the edge.</li>
-<li>Annotate what you find (clean, dirty, ...) and how far around it applies.</li>
+<li>Annotate what you find (clean, dirty, ...) and how far around it applies.
+<b>Labels…</b> adds your own labels or hides old ones.</li>
 <li>If the tip crashed during the last x/y move, press <b>Crash on last x/y move</b>.</li>
 </ol>
 Setting amplitude and frequency in Nanonis is fine: they are read before each move.<br><br>
@@ -62,7 +75,12 @@ Setting amplitude and frequency in Nanonis is fine: they are read before each mo
 To add a forgotten remark, select the point in the timeline (arrow keys) and annotate:
 it is inserted there. Moves always happen now."""
 
-TAGS = ("clean", "flat", "dirty", "tip shaped")
+# The default labels keep the symbols they had before labels could be customized;
+# a label with an emoji shows the emoji, any other label a dot in its color.
+SYMBOLS = {"clean": "smile", "flat": "smile", "dirty": "frown", "tip shaped": "star"}
+
+TIMELINE_INDEX = Qt.UserRole  # on each row: the timeline index it shows
+BUNDLE_KEY = Qt.UserRole + 1  # on each bundle: its first seq, to keep it open on refills
 
 # Map layers, bottom to top. The tip is always drawn on top of them.
 LAYERS = ("sample", "annotations", "crashes", "path", "approaches", "plan", "labels")
@@ -85,12 +103,13 @@ def first_line(text):
     return text.strip().splitlines()[0] if text.strip() else ""
 
 
-def length_text(length_nm):
-    return f"{length_nm / 1000:.3g} µm" if abs(length_nm) >= 1000 else f"{length_nm:.0f} nm"
+def label_text(label):
+    return f"{label.emoji} {label.name}".strip()
 
 
-def describe(event):
-    """One line per event for the timeline list."""
+def describe(event, label=None):
+    """One line per event for the timeline list. label: tag id -> Label, to
+    show annotations with the current names."""
     match event:
         case Sample():
             return f"sample: {event.name}"
@@ -103,120 +122,31 @@ def describe(event):
         case ApproachStart():
             return "approach started"
         case ApproachStop():
-            return "approach stopped"
+            return "● approach stopped"
         case ApproachSteps():
             steps = "unknown number of" if event.nsteps is None else event.nsteps
             return f"approach took {steps} steps ({event.direction})"
         case Annotate():
-            return f"{', '.join(event.tags) or 'note'}, r={event.radius_nm:g} nm  {first_line(event.note)}"
+            tags = ", ".join(label(tag).name if label else tag for tag in event.tags)
+            return f"{tags or 'note'}, r={event.radius_nm:g} nm  {first_line(event.note)}"
         case Crash():
             return f"crash along #{event.move_seq}, r={event.radius_nm:g} nm  {first_line(event.note)}"
         case OnSample():
             return "back on the sample" if event.on_sample else "left the sample"
+        case Labels():
+            hidden = [label_text(x) for x in event.labels if x.hidden]
+            shown = ", ".join(label_text(x) for x in event.labels if not x.hidden)
+            return f"labels: {shown}" + (f"  (hidden: {', '.join(hidden)})" if hidden else "")
     return event.type
 
 
-def translucent(color, alpha):
-    qcolor = QColor(color)
-    qcolor.setAlpha(alpha)
-    return qcolor
-
-
-# --- Shapes ------------------------------------------------------------------
-# Glyphs keep their size on screen: paths in pixels, y pointing down.
-
-
-def polygon_path(points):
-    path = QPainterPath()
-    path.addPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
-    path.closeSubpath()
-    return path
-
-
-def tip_path():
-    # an etched STM tip: a wire tapering to its apex, which is at the position (0, 0)
-    path = QPainterPath(QPointF(0, 0))
-    path.cubicTo(-1, -8, -6, -16, -6, -28)
-    path.lineTo(-6, -44)
-    path.lineTo(6, -44)
-    path.lineTo(6, -28)
-    path.cubicTo(6, -16, 1, -8, 0, 0)
-    return path
-
-
-def star_path(radius_px):
-    points = []
-    for k in range(10):
-        r_px = radius_px if k % 2 == 0 else 0.45 * radius_px
-        angle = math.pi * k / 5
-        points.append((r_px * math.sin(angle), -r_px * math.cos(angle)))
-    return polygon_path(points)
-
-
-def face_path(radius_px, happy):
-    """A filled face with eyes and mouth cut out: smiling or frowning."""
-    r = radius_px
-    face = QPainterPath()
-    face.addEllipse(QPointF(0, 0), r, r)
-    mouth = QPainterPath()
-    if happy:  # the lower part of a circle around the middle of the face
-        rect = QRectF(-0.55 * r, -0.5 * r, 1.1 * r, 1.1 * r)
-        mouth.arcMoveTo(rect, 205)
-        mouth.arcTo(rect, 205, 130)
-    else:  # the upper part of a circle below the face
-        rect = QRectF(-0.5 * r, 0.3 * r, r, r)
-        mouth.arcMoveTo(rect, 35)
-        mouth.arcTo(rect, 35, 110)
-    stroker = QPainterPathStroker()
-    stroker.setWidth(0.16 * r)
-    stroker.setCapStyle(Qt.RoundCap)
-    cut = stroker.createStroke(mouth)
-    for side in (-1, 1):
-        cut.addEllipse(QPointF(side * 0.36 * r, -0.3 * r), 0.14 * r, 0.14 * r)
-    return face.subtracted(cut)
-
-
-def arrow_path(angle_deg):
-    """An arrow head pointing at angle_deg (clockwise from +x on screen)."""
-    head = polygon_path([(10, 0), (-7, -8), (-3, 0), (-7, 8)])
-    return QTransform().rotate(angle_deg).map(head)
-
-
-def convex_hull(points):
-    points = sorted(set(points))
-    if len(points) <= 2:
-        return points
-
-    def cross(o, a, b):
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-
-    def half(points):
-        hull = []
-        for point in points:
-            while len(hull) >= 2 and cross(hull[-2], hull[-1], point) <= 0:
-                hull.pop()
-            hull.append(point)
-        return hull[:-1]
-
-    return half(points) + half(points[::-1])
-
-
-def blob(points_nm, radius_nm):
-    """Everything closer than radius_nm to the convex hull of the points."""
-    hull = convex_hull(points_nm)
-    shape = QPainterPath()
-    for x_nm, y_nm in hull:
-        circle = QPainterPath()
-        circle.addEllipse(QPointF(x_nm, y_nm), radius_nm, radius_nm)
-        shape = shape.united(circle)
-    if len(hull) >= 2:
-        outline = polygon_path(hull)
-        stroker = QPainterPathStroker()
-        stroker.setWidth(2 * radius_nm)
-        stroker.setJoinStyle(Qt.RoundJoin)
-        stroker.setCapStyle(Qt.RoundCap)
-        shape = shape.united(stroker.createStroke(outline)).united(outline)
-    return shape
+def describe_bundle(events):
+    """One line for a bundle of similar moves, e.g. z+ 110 steps."""
+    first = events[0]
+    nmoves = sum(isinstance(e, Move) for e in events)
+    stopped = ", stopped" if any(isinstance(e, MoveStop) for e in events) else ""
+    return (f"{first.direction} {bundle_steps(events)} steps ({first.amplitude_V:g} V, "
+            f"{first.frequency_Hz:g} Hz)   [{nmoves} moves{stopped}]")
 
 
 class Glyph(QGraphicsPathItem):
@@ -230,6 +160,20 @@ class Glyph(QGraphicsPathItem):
         self.setPen(pg.mkPen(outline, width=1.2) if outline else QPen(Qt.NoPen))
         if tooltip:
             self.setToolTip(tooltip)
+
+
+def emoji_glyph(emoji, x_nm, y_nm, offset_px, tooltip):
+    """An emoji of fixed screen size, centred offset_px right of a map position.
+    Drawn as text: as a path, colored emoji would lose their color."""
+    anchor = Glyph(QPainterPath(), x_nm, y_nm, "w", tooltip, outline=None)
+    text = QGraphicsSimpleTextItem(emoji, anchor)
+    font = QFont()
+    font.setPixelSize(22)
+    text.setFont(font)
+    size = text.boundingRect()
+    text.setPos(offset_px - size.width() / 2, -size.height() / 2)
+    text.setToolTip(tooltip)
+    return anchor
 
 
 class ScaleBar(QWidget):
@@ -279,7 +223,9 @@ class MapView(pg.PlotWidget):
         super().__init__(background="w")
         self.colors = config["colors"]
         self.cloud_radius_nm = config["map"]["cloud_radius_nm"]
+        self.annotation_shape = config["map"]["annotation_shape"]
         self.on_approach_clicked = on_approach_clicked
+        self.drawn = None  # arguments of the last draw, to draw again
         self.setAntialiasing(True)
         self.hideAxis("left")
         self.hideAxis("bottom")
@@ -348,9 +294,18 @@ class MapView(pg.PlotWidget):
             self.layer_items[layer].append(item)
         self.addItem(item, ignoreBounds=True)
 
+    def set_annotation_shape(self, shape):
+        """Intent (2026-12-21): "a dropdown that selects between circle and square
+        to visually change the annotations on the fly"."""
+        self.annotation_shape = shape
+        if self.drawn:
+            self.draw(*self.drawn)
+
     def draw(self, state, now=None, plan=None):
         """Draw a state. When looking at the past, `now` is the live state and
         `plan` the moves back to the past position."""
+        self.drawn = (state, now, plan)
+        self.label = label_lookup(state)  # the labels of the state drawn, so looking back shows the old ones
         self.clear()
         self.layer_items = {layer: [] for layer in LAYERS}
         self.extent = [(state.x_nm, state.y_nm, 0)]
@@ -360,8 +315,8 @@ class MapView(pg.PlotWidget):
         self.draw_clouds(state.approaches)
         for mark in state.marks:
             self.draw_mark(mark)
-            labels.append((mark.x_nm, mark.y_nm, ", ".join(mark.tags) or first_line(mark.note),
-                           self.mark_color(mark.tags)))
+            names = ", ".join(self.label(tag).name for tag in mark.tags)
+            labels.append((mark.x_nm, mark.y_nm, names or first_line(mark.note), self.mark_color(mark.tags)))
         for crash in state.crashes:
             labels.append((*self.draw_crash(crash), "crash", self.colors["crash"]))
         self.draw_path(state.visits)
@@ -377,10 +332,7 @@ class MapView(pg.PlotWidget):
             self.fit_view()
 
     def mark_color(self, tags):
-        for tag in ("dirty", "tip shaped", "clean", "flat"):  # most important first
-            if tag in tags:
-                return self.colors[tag]
-        return self.colors["other"]
+        return self.label(tags[0]).color if tags else self.colors["other"]
 
     def path_color(self, on_sample):
         return self.colors["on_sample" if on_sample else "off_sample"]
@@ -422,7 +374,9 @@ class MapView(pg.PlotWidget):
                                           pen=pg.mkPen(self.path_color(on_sample), width=2.5, style=Qt.DashLine)))
 
     def draw_approaches(self, approaches):
-        # Intent: "only add a dot (visually on the path) if approach is done"
+        # Intent: "only add a dot (visually on the path) if approach is done";
+        # later (2026-12-21): "when approach finished mark that with a black dot".
+        # A running approach is a ring around the tip.
         def describe_approach(x, y, data):  # pyqtgraph passes these as keywords
             approach = data
             where = "on the sample" if approach.on_sample else "off the sample"
@@ -435,44 +389,55 @@ class MapView(pg.PlotWidget):
         if done:
             points = pg.ScatterPlotItem(
                 [a.x_nm for a in done], [a.y_nm for a in done], data=done,
-                symbol="o", size=13, pen=pg.mkPen("w", width=1.5), brush=pg.mkBrush(self.colors["approach"]),
+                symbol="o", size=13, pen=pg.mkPen("w", width=1.5), brush=pg.mkBrush(self.colors["approach_done"]),
                 hoverable=True, tip=describe_approach,
             )
             points.sigClicked.connect(lambda _, clicked, __: self.on_approach_clicked(clicked[0].data().seq))
             self.add("approaches", points)
         self.extent += [(a.x_nm, a.y_nm, 0) for a in done]
+        running = [a for a in approaches if not a.done]
+        if running:
+            self.add("approaches", pg.ScatterPlotItem(
+                [a.x_nm for a in running], [a.y_nm for a in running], symbol="o", size=26,
+                pen=pg.mkPen(self.colors["approach"], width=3), brush=None))
 
     def draw_mark(self, mark):
+        labels = [self.label(tag) for tag in mark.tags]
         color = self.mark_color(mark.tags)
-        tooltip = "\n".join(filter(None, [", ".join(mark.tags), mark.note]))
+        tooltip = "\n".join(filter(None, [", ".join(label_text(label) for label in labels), mark.note]))
         r_nm = mark.radius_nm
-        circle = QGraphicsEllipseItem(mark.x_nm - r_nm, mark.y_nm - r_nm, 2 * r_nm, 2 * r_nm)
-        circle.setPen(pg.mkPen(color, width=1.5))
-        circle.setBrush(QBrush(translucent(color, 50)))
-        circle.setToolTip(tooltip)
-        self.add("annotations", circle)
+        area = QPainterPath()
+        if self.annotation_shape == "square":
+            area.addRect(QRectF(mark.x_nm - r_nm, mark.y_nm - r_nm, 2 * r_nm, 2 * r_nm))
+        else:
+            area.addEllipse(QPointF(mark.x_nm, mark.y_nm), r_nm, r_nm)
+        area_item = QGraphicsPathItem(area)
+        area_item.setPen(pg.mkPen(color, width=1.5))
+        area_item.setBrush(QBrush(translucent(color, 50)))
+        area_item.setToolTip(tooltip)
+        self.add("annotations", area_item)
         self.extent.append((mark.x_nm, mark.y_nm, r_nm))
 
         # Intent: "if flat and or clean annotate a smile. if dirty a frown. if tip shaped a star."
-        glyphs = []
-        if "clean" in mark.tags or "flat" in mark.tags:
-            glyphs.append((face_path(12, happy=True), self.colors["clean" if "clean" in mark.tags else "flat"]))
-        if "dirty" in mark.tags:
-            glyphs.append((face_path(12, happy=False), self.colors["dirty"]))
-        if "tip shaped" in mark.tags:
-            glyphs.append((star_path(13), self.colors["tip shaped"]))
+        # One symbol per label: its emoji if it has one.
+        dot = QPainterPath()
+        dot.addEllipse(QPointF(0, 0), 6, 6)
+        symbols = {"smile": face_path(12, happy=True), "frown": face_path(12, happy=False), "star": star_path(13)}
+        glyphs = [(label.emoji or symbols.get(SYMBOLS.get(label.id), dot), label.color) for label in labels]
         if not glyphs:  # a note only
-            dot = QPainterPath()
-            dot.addEllipse(QPointF(0, 0), 5, 5)
             glyphs.append((dot, self.colors["other"]))
         # side by side, right of the point, where the tip and approach dot leave room;
         # marks made at the same point continue the row
         point = (round(mark.x_nm), round(mark.y_nm))
         first = self.glyph_slots.get(point, 0)
         self.glyph_slots[point] = first + len(glyphs)
-        for k, (path, glyph_color) in enumerate(glyphs, start=first):
-            self.add("annotations", Glyph(path.translated(24 + 28 * k, 0), mark.x_nm, mark.y_nm,
-                                          glyph_color, tooltip))
+        for k, (symbol, glyph_color) in enumerate(glyphs, start=first):
+            offset_px = 24 + 28 * k
+            if isinstance(symbol, str):
+                self.add("annotations", emoji_glyph(symbol, mark.x_nm, mark.y_nm, offset_px, tooltip))
+            else:
+                self.add("annotations", Glyph(symbol.translated(offset_px, 0), mark.x_nm, mark.y_nm,
+                                              glyph_color, tooltip))
 
     def draw_crash(self, crash):
         """A band of width 2 * radius around the line of the move, a star in its
@@ -589,6 +554,83 @@ class ApproachStepsDialog(QDialog):
         super().accept()
 
 
+class LabelsDialog(QDialog):
+    """Intent (2026-12-21): "a button that opens a customization panel that
+    allows a color, a label, emoji. color is default black. emoji not required.
+    [...] we can hide old labels, meaning they still exist but don't show up in
+    the UI." Labels are never removed, only hidden, so annotations keep theirs."""
+
+    def __init__(self, parent, labels):
+        super().__init__(parent, windowTitle="Labels")
+        self.labels = [replace(label) for label in labels]
+        self.rows = []  # (label, emoji edit, name edit, hidden box)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Labels for annotations. A change is recorded in the history: looking back "
+            "shows the labels of then.<br><small>Hidden labels are not offered for new "
+            "annotations, but stay in the history and on the map.</small>", wordWrap=True))
+        self.grid = QGridLayout()
+        for column, title in enumerate(("emoji", "name", "color", "hide")):
+            self.grid.addWidget(QLabel(f"<b>{title}</b>"), 0, column)
+        for label in self.labels:
+            self.add_row(label)
+        layout.addLayout(self.grid)
+        layout.addWidget(QPushButton("Add label", clicked=self.add_label))
+        layout.addWidget(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
+                                          accepted=self.accept, rejected=self.reject))
+        self.resize(520, self.sizeHint().height())
+
+    def add_row(self, label):
+        emoji = QLineEdit(label.emoji, placeholderText="none", maxLength=8)
+        emoji.setFixedWidth(80)
+        emoji.setToolTip("Optional. Type or paste an emoji (Windows: Win + . ; macOS: Ctrl + Cmd + Space).")
+        name = QLineEdit(label.name, placeholderText="name")
+        color = QPushButton()
+        color.clicked.connect(lambda: self.pick_color(label, color))
+        self.show_color(color, label.color)
+        hidden = QCheckBox(checked=label.hidden)
+        row = len(self.rows) + 1
+        for column, widget in enumerate((emoji, name, color, hidden)):
+            self.grid.addWidget(widget, row, column)
+        self.rows.append((label, emoji, name, hidden))
+        return name
+
+    def add_label(self):
+        label = Label(id="", name="")  # the id is given on OK, from the name
+        self.labels.append(label)
+        self.add_row(label).setFocus()
+
+    def pick_color(self, label, button):
+        color = QColorDialog.getColor(QColor(label.color), self, "Label color")
+        if color.isValid():
+            label.color = color.name()
+            self.show_color(button, label.color)
+
+    @staticmethod
+    def show_color(button, color):
+        text_color = "white" if QColor(color).lightness() < 140 else "black"
+        button.setText(color)
+        button.setStyleSheet(f"background:{color}; color:{text_color}; padding:4px 10px;")
+
+    def accept(self):
+        for label, emoji, name, hidden in self.rows:
+            label.emoji, label.name, label.hidden = emoji.text().strip(), name.text().strip(), hidden.isChecked()
+        kept = [label for label in self.labels if label.id or label.name]  # not: added, then left empty
+        names = [label.name.casefold() for label in kept]
+        if not all(names) or len(set(names)) != len(names):
+            QMessageBox.warning(self, "Labels", "Every label needs a name, and the names must differ.")
+            return
+        self.labels = kept
+        ids = {label.id for label in kept}
+        for label in kept:
+            if not label.id:
+                label.id, copy = label.name, 2
+                while label.id in ids:  # an old label had this name once
+                    label.id, copy = f"{label.name} ({copy})", copy + 1
+                ids.add(label.id)
+        super().accept()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, history, config, backend):
         super().__init__()
@@ -607,9 +649,16 @@ class MainWindow(QMainWindow):
         self.timeline = Timeline(self.events)
 
         self.map = MapView(config, on_approach_clicked=self.view_seq)
-        self.events_list = QListWidget(currentRowChanged=lambda row: self.view(row + 1) if row >= 0 else None)
+        self.view3d = View3D(config)
+        self.events_tree = QTreeWidget(headerHidden=True, uniformRowHeights=True)
+        self.events_tree.currentItemChanged.connect(
+            lambda item, _: self.view(item.data(0, TIMELINE_INDEX)) if item is not None else None)
+        self.events_tree.itemCollapsed.connect(self.bundle_closed)
+        self.event_items = []  # the row of each event of the timeline
         for keys in (QKeySequence.Delete, QKeySequence(Qt.Key_Backspace)):
-            QShortcut(keys, self.events_list, activated=self.delete_selected, context=Qt.WidgetShortcut)
+            QShortcut(keys, self.events_tree, activated=self.delete_selected, context=Qt.WidgetShortcut)
+        self.tag_boxes = {}  # label id -> check box
+        self.offered_labels = None  # the labels the check boxes were made for
         self.build_layout(simulated)
         self.map.scene().sigMouseMoved.connect(self.show_cursor_position)
         self.show_cursor_position(None)
@@ -619,10 +668,19 @@ class MainWindow(QMainWindow):
     # --- layout --------------------------------------------------------------
 
     def build_layout(self, simulated):
+        # Intent: the 3D view "left to the history panel [...] small [...] 1/3 of width"
+        bottom = QSplitter(Qt.Horizontal)
+        view3d_box = QGroupBox("3D")
+        QVBoxLayout(view3d_box).addWidget(self.view3d)
+        bottom.addWidget(view3d_box)
+        bottom.addWidget(self.timeline_box())
+        bottom.setSizes([330, 670])
+        bottom.setStretchFactor(0, 1)
+        bottom.setStretchFactor(1, 2)
         left = QSplitter(Qt.Vertical)
         left.addWidget(self.map_box())
-        left.addWidget(self.timeline_box())
-        left.setSizes([680, 260])
+        left.addWidget(bottom)
+        left.setSizes([630, 310])
 
         controls = QWidget()
         column = QVBoxLayout(controls)
@@ -640,10 +698,11 @@ class MainWindow(QMainWindow):
         column.addWidget(self.approach_box())
         column.addWidget(self.annotate_box())
         column.addStretch()
-        scroll = QScrollArea(widgetResizable=True)
+        self.controls = controls
+        self.controls_scroll = scroll = QScrollArea(widgetResizable=True)
         scroll.setWidget(controls)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(controls.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width())
+        self.show_tag_boxes(self.timeline.state.labels)  # before measuring: they set the width
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(left)
@@ -663,6 +722,12 @@ class MainWindow(QMainWindow):
             checkbox.toggled.connect(lambda on, layer=layer: self.map.set_layer_visible(layer, on))
             row.addWidget(checkbox)
         row.addStretch()
+        row.addWidget(QLabel("Annotations:"))
+        shape = QComboBox()
+        shape.addItems(ANNOTATION_SHAPES)
+        shape.setCurrentText(self.map.annotation_shape)
+        shape.currentTextChanged.connect(self.map.set_annotation_shape)
+        row.addWidget(shape)
         row.addWidget(QPushButton("Fit", clicked=self.map.fit))
         layout.addLayout(row)
         layout.addWidget(self.map)
@@ -684,8 +749,12 @@ class MainWindow(QMainWindow):
         font.setPointSizeF(self.font().pointSizeF() + 1)
         self.position_label.setFont(font)
         self.on_sample_label = QLabel()
+        self.height_label = QLabel()
+        self.height_label.setToolTip("Tip height above the plane fitted through the approaches on the "
+                                     "sample (see the 3D view). Coarse steps are not precise: an estimate.")
         layout.addWidget(self.position_label)
         layout.addWidget(self.on_sample_label)
+        layout.addWidget(self.height_label)
         return box
 
     def move_box(self):
@@ -723,17 +792,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.annotate_hint)
         self.on_sample_button = QPushButton(clicked=self.toggle_on_sample)
         layout.addWidget(self.on_sample_button)
-        tags_row = QHBoxLayout()
-        self.tag_boxes = {tag: QCheckBox(tag) for tag in TAGS}
-        for checkbox in self.tag_boxes.values():
-            tags_row.addWidget(checkbox)
-        layout.addLayout(tags_row)
+        self.tags_grid = QGridLayout()  # filled by show_tag_boxes
+        layout.addLayout(self.tags_grid)
         self.note_edit = QPlainTextEdit(placeholderText="note (optional, several lines possible)")
         self.note_edit.setFixedHeight(80)
         layout.addWidget(self.note_edit)
         self.radius_spin = QDoubleSpinBox(minimum=1, maximum=1e6, decimals=0, suffix=" nm radius",
                                           value=self.config["defaults"]["radius_nm"])
-        layout.addWidget(self.radius_spin)
+        radius_row = QHBoxLayout()
+        radius_row.addWidget(self.radius_spin, stretch=1)
+        labels_button = QPushButton("Labels…", clicked=self.edit_labels)
+        labels_button.setToolTip("Add labels, change their name, color and emoji, or hide old ones")
+        radius_row.addWidget(labels_button)
+        layout.addLayout(radius_row)
         buttons = QHBoxLayout()
         buttons.addWidget(QPushButton("Annotate", clicked=self.annotate))
         self.crash_button = QPushButton("Crash on last x/y move", clicked=self.mark_crash)
@@ -743,20 +814,22 @@ class MainWindow(QMainWindow):
         return self.annotate_group
 
     def timeline_box(self):
-        box = QGroupBox("Timeline  (arrow keys step through it; Delete removes a wrong remark)")
+        box = QGroupBox("Timeline  (arrow keys step; Delete removes a remark)")
         layout = QVBoxLayout(box)
         row = QHBoxLayout()
-        row.addWidget(QPushButton("◀", clicked=lambda: self.view(self.timeline.index - 1)))
-        row.addWidget(QPushButton("▶", clicked=lambda: self.view(self.timeline.index + 1)))
+        row.addWidget(QPushButton("◀", clicked=lambda: self.step(-1)))
+        row.addWidget(QPushButton("▶", clicked=lambda: self.step(+1)))
         row.addWidget(QPushButton("Now", clicked=lambda: self.view(len(self.events))))
         self.viewing_label = QLabel()
+        # long texts are cut, rather than pushing the 3D view aside
+        self.viewing_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.viewing_label, stretch=1)
         self.delete_button = QPushButton("Delete", clicked=self.delete_selected)
         row.addWidget(self.delete_button)
         self.go_back_button = QPushButton("Walk back here…", clicked=self.walk_back)
         row.addWidget(self.go_back_button)
         layout.addLayout(row)
-        layout.addWidget(self.events_list)
+        layout.addWidget(self.events_tree)
         return box
 
     # --- recording -----------------------------------------------------------
@@ -794,11 +867,13 @@ class MainWindow(QMainWindow):
 
         if self.viewing_past():
             self.map.draw(viewed, now=live, plan=path_to(live, viewed))
+            self.view3d.show_state(viewed, now=live)
             seq = self.selected_event().seq if self.timeline.index else None
             when = timestamp(self.selected_event()) if seq is not None else ""
             self.viewing_label.setText(f"<b>Looking back</b> at #{seq}  {when}")
         else:
             self.map.draw(live)
+            self.view3d.show_state(live)
             self.viewing_label.setText("Live")
 
         sample = live.sample_name or "unknown sample"
@@ -810,6 +885,12 @@ class MainWindow(QMainWindow):
             f"x = {live.x_nm:9.0f} nm\ny = {live.y_nm:9.0f} nm\nz = {live.z_nm:9.0f} nm")
         color = self.map.path_color(live.on_sample)
         self.on_sample_label.setText(f"<b style='color:{color}'>{'ON' if live.on_sample else 'OFF'} the sample</b>")
+        surface = surface_fit(live.approaches)
+        if surface is None or not live.on_sample:  # off the sample the plane means nothing
+            self.height_label.setText("height above the surface: unknown")
+        else:
+            height_nm = live.z_nm - surface.z_nm(live.x_nm, live.y_nm)
+            self.height_label.setText(f"height above the surface ≈ <b>{length_text(height_nm)}</b>")
 
         # remarks go to the point being viewed
         if self.viewing_past():
@@ -823,6 +904,7 @@ class MainWindow(QMainWindow):
         self.on_sample_button.setText("Last move left the sample" if viewed.on_sample
                                       else "Last move reached the sample")
         self.crash_button.setEnabled(bool(viewed.move_lines))
+        self.show_tag_boxes(viewed.labels)
 
         busy = self.move is not None or live.approaching
         for button in self.move_buttons.values():
@@ -832,22 +914,98 @@ class MainWindow(QMainWindow):
         self.go_back_button.setEnabled(self.viewing_past() and not busy)
         self.delete_button.setEnabled(isinstance(self.selected_event(), DELETABLE))
 
-        self.events_list.blockSignals(True)
-        self.events_list.setCurrentRow(self.timeline.index - 1)
-        self.events_list.blockSignals(False)
-        if self.events_list.currentItem() is not None:
-            self.events_list.scrollToItem(self.events_list.currentItem())
+        self.events_tree.blockSignals(True)
+        item = self.item_for(self.timeline.index)
+        self.events_tree.setCurrentItem(item)
+        self.events_tree.blockSignals(False)
+        if item is not None:
+            self.events_tree.scrollToItem(item)
 
     def fill_events_list(self):
-        self.events_list.blockSignals(True)
-        self.events_list.clear()
-        for event in self.events:
-            later = "   (added later)" if event.after_seq is not None else ""
-            item = QListWidgetItem(f"#{event.seq:<4} {timestamp(event)}   {describe(event)}{later}")
-            if not isinstance(event, DELETABLE):
-                item.setToolTip("what the motors did cannot be deleted")
-            self.events_list.addItem(item)
-        self.events_list.blockSignals(False)
+        """One row per event; similar moves in a row are bundled under one row,
+        closed unless it was open before."""
+        tree = self.events_tree
+        open_bundles = {tree.topLevelItem(i).data(0, BUNDLE_KEY) for i in range(tree.topLevelItemCount())
+                        if tree.topLevelItem(i).isExpanded()}
+        label = label_lookup(self.live_state())
+        tree.blockSignals(True)
+        tree.clear()
+        self.event_items = []
+        for group in bundles(self.events):
+            rows = []
+            for index in group:
+                event = self.events[index]
+                later = "   (added later)" if event.after_seq is not None else ""
+                row = QTreeWidgetItem([f"#{event.seq:<4} {timestamp(event)}   {describe(event, label)}{later}"])
+                row.setData(0, TIMELINE_INDEX, index + 1)
+                if not isinstance(event, DELETABLE):
+                    row.setToolTip(0, "what the motors did cannot be deleted")
+                rows.append(row)
+            if len(group) == 1:
+                tree.addTopLevelItem(rows[0])
+            else:
+                events = [self.events[index] for index in group]
+                seqs = f"#{events[0].seq}–{events[-1].seq}"
+                bundle = QTreeWidgetItem([f"{seqs:<5} {timestamp(events[0])}   {describe_bundle(events)}"])
+                bundle.setData(0, TIMELINE_INDEX, group[-1] + 1)
+                bundle.setData(0, BUNDLE_KEY, events[0].seq)
+                bundle.setToolTip(0, "similar moves in a row, shown as one; open it to see each move")
+                bundle.addChildren(rows)
+                tree.addTopLevelItem(bundle)
+                bundle.setExpanded(events[0].seq in open_bundles)
+            self.event_items += rows
+        tree.blockSignals(False)
+
+    def item_for(self, index):
+        """The row showing timeline index: a closed bundle stands for its last
+        event; an index inside a bundle opens it."""
+        if index == 0:
+            return None
+        item = self.event_items[index - 1]
+        bundle = item.parent()
+        if bundle is not None and not bundle.isExpanded():
+            if bundle.data(0, TIMELINE_INDEX) == index:
+                return bundle
+            bundle.setExpanded(True)
+        return item
+
+    def bundle_closed(self, bundle):
+        if self.events_tree.currentItem() is not None and self.events_tree.currentItem().parent() is bundle:
+            self.view(bundle.data(0, TIMELINE_INDEX))
+
+    def step(self, direction):
+        """One row back (-1) or on (+1); a closed bundle is one step, like the arrow keys."""
+        tree = self.events_tree
+        current = tree.currentItem() if self.timeline.index else None
+        if current is None:
+            target = tree.topLevelItem(0) if direction > 0 else None
+        else:
+            target = tree.itemBelow(current) if direction > 0 else tree.itemAbove(current)
+        if target is not None:
+            self.view(target.data(0, TIMELINE_INDEX))
+        elif direction < 0:
+            self.view(0)
+
+    def show_tag_boxes(self, labels):
+        """A check box for each label of the point viewed, hidden labels left out."""
+        offered = [label for label in labels if not label.hidden]
+        if offered == self.offered_labels:
+            return
+        checked = {tag for tag, box in self.tag_boxes.items() if box.isChecked()}
+        for box in self.tag_boxes.values():
+            self.tags_grid.removeWidget(box)
+            box.deleteLater()
+        self.tag_boxes = {}
+        for k, label in enumerate(offered):
+            box = QCheckBox(label_text(label), checked=label.id in checked)
+            box.setStyleSheet(f"color:{label.color}")
+            self.tags_grid.addWidget(box, k // 4, k % 4)
+            self.tag_boxes[label.id] = box
+        self.offered_labels = offered
+        # the controls never get narrower than they need, so nothing is cut off
+        self.controls.adjustSize()
+        needed_px = self.controls.sizeHint().width() + self.controls_scroll.verticalScrollBar().sizeHint().width()
+        self.controls_scroll.setMinimumWidth(max(self.controls_scroll.minimumWidth(), needed_px))
 
     def selected_event(self):
         """The last event of the point being viewed, or None at the very start."""
@@ -896,6 +1054,13 @@ class MainWindow(QMainWindow):
             self.view(index - 1)  # the point just before the deleted event
 
     # --- sample --------------------------------------------------------------
+
+    def edit_labels(self):
+        """Edits the labels from now on, also while looking back."""
+        live = self.live_state()
+        dialog = LabelsDialog(self, live.labels)
+        if dialog.exec() == QDialog.Accepted and dialog.labels != live.labels:
+            self.record(Labels(labels=dialog.labels))
 
     def edit_sample(self):
         live = self.live_state()

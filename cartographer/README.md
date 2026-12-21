@@ -12,7 +12,7 @@ python launch.py cartographer --simulate    # without Nanonis, nothing moves
 
 Each sample gets its own history file. You choose where to store it. The suggested name is date, time and sample name, e.g. `20261006_1520_Au_111.jsonl`. Storing and opening start in the newest folder named like `2026-10-03` in `E:/`, or in the current directory if there is none.
 
-On first start, `cartographer/config.toml` is created with default settings. Edit it to set this STM's step lengths for each direction, the folder that holds the dated folders (`data_root`), the size of the sample cloud and the map colors. Settings missing from an older config file take their default.
+On first start, `cartographer/config.toml` is created with default settings. Edit it to set this STM's step lengths for each direction, the folder that holds the dated folders (`data_root`), the default annotation radius (500 nm), the size of the sample cloud, circles or squares for annotations, and the map colors. Settings missing from an older config file take their default. A value written in an older config file stays, e.g. `radius_nm = 100.0`: delete the line to get the new default.
 
 ## For the operator
 
@@ -22,20 +22,25 @@ The map is only correct if cartographer sees every movement.
 2. **Stop a move with the cartographer Stop button,** not in Nanonis.
 3. **When an approach finishes, enter how many z steps it took.** Nanonis doesn't report this number. If you don't know, the surface is assumed to be as high as at the nearest earlier approach.
 4. **Right after the move that left the sample or reached it, press the sample button.** The edge is assumed to be halfway along that move.
-5. **Annotate what you find:** dirty, clean, flat, tip shaped, or a note, along with how far around it applies (radius).
+5. **Annotate what you find:** clean, flat, dirty, tip shaped, or a note, along with how far around it applies (radius). **Labels…** adds your own labels (name, color, optional emoji) and hides old ones. Hidden labels are no longer offered, but what was annotated with them stays.
 6. **If the tip crashed during an x/y move,** mark that move as a crash.
 7. **To correct a remark,** select it in the timeline and press Delete. **To add a forgotten one,** go to its point in the timeline (arrow keys) and annotate. It is inserted there. Moves always happen now and can't be deleted.
 
-On the map, the dashed path has an arrow in the middle of each move. Dots mark the approaches. A faint blue cloud spreads around the approaches on the sample, a grey one around those on the sample plate. Annotations show a smile (clean or flat), a frown (dirty) or a star (tip shaped). A crash is a red star.
+On the map, the dashed path has an arrow in the middle of each move. Black dots mark finished approaches; an orange ring shows an approach that is running. A faint blue cloud spreads around the approaches on the sample, a grey one around those on the sample plate. Annotations are circles or squares (switch with **Annotations:** above the map) with a symbol per label: a smile (clean, flat), a frown (dirty), a star (tip shaped), the label's emoji, or a dot in its color. A crash is a red star.
+
+In the timeline, moves in a row in the same direction at the same amplitude and frequency are shown as one line, e.g. `z+ 110 steps [2 moves]`. Open it with the arrow to see each move. The file keeps every move.
+
+The 3D view left of the timeline looks at the tip from the front right, above. The blue plane is fitted through the approaches on the sample and covers the area explored. Each approach is a black dot with a line to the plane, and the dotted line under the tip gives its height above the plane. With three approaches that are not in a line, the tilt of the sample is written at the top. z is stretched so that the relief shows, by the factor shown. Drag to turn, use the wheel to stretch z, double-click to reset. The height above the surface is also shown with the tip position. It is an estimate from coarse steps.
 
 ## History file
 
 Everything is stored in one history file (`*.jsonl`). Replaying the file reproduces every earlier state of the map, so you can step back and forth in time and plan the way back to any earlier point.
 
 - The file is UTF-8 text with one JSON object per line. Lines are only ever added.
-- Line 1 is a header holding the format version the file was created with: `{"format": "cartographer-history", "version": 2, ...}`. Version 1 files are read and continued as they are, because version 2 only adds `delete` and `after_seq`.
+- Line 1 is a header holding the format version: `{"format": "cartographer-history", "version": 3, ...}`. Each version only adds to the one before: version 2 added `delete` and `after_seq`, version 3 added `labels`. An older file is upgraded when it is opened: only its header line changes, to the current version, and it lists the upgrade in `upgrades` (`{"from": 2, "to": 3, "time": ...}`). The events stay as they are. A file from a newer version is refused.
 - Every following line is one event: `seq` (0, 1, 2, ...), `time` (ISO 8601 date and time with time zone), `type` and its fields.
 - Each field name ends in its unit (`radius_nm`, `amplitude_V`). Step counts are plain numbers.
+- Annotations name labels by their `id`, which never changes, so renaming or recoloring a label carries over to earlier annotations. The labels at a point of the timeline are those of the last `labels` event before it. A new history writes the defaults right after `sample`. A history without a `labels` event (versions 1 and 2) has the defaults: `clean` `#2ca02c`, `flat` `#17a2b8`, `dirty` `#8c564b`, `tip shaped` `#9467bd`, without emoji.
 - The timeline is the events in file order, with two corrections. An event with `after_seq` was recorded later but belongs right after event `after_seq`; only `annotate`, `crash` and `on_sample` can be inserted like this. A `delete` removes its target from the timeline; only `annotate`, `crash`, `on_sample` and `approach_steps` can be deleted. The deleted line stays in the file.
 
 | type | fields | meaning |
@@ -46,7 +51,8 @@ Everything is stored in one history file (`*.jsonl`). Replaying the file reprodu
 | `move_stop` | `nsteps_done` | previous move stopped early |
 | `approach_start` / `approach_stop` | | auto approach on / off |
 | `approach_steps` | `direction`, `nsteps` (`null` = don't know) | z steps of the last approach, entered by hand |
-| `annotate` | `tags`, `radius_nm`, `note` | remark about the current position |
+| `labels` | `labels`: list of `id`, `name`, `color`, `emoji` (`""` = none), `hidden` | all labels from now on; new labels are black unless chosen otherwise |
+| `annotate` | `tags` (label ids), `radius_nm`, `note` | remark about the current position |
 | `crash` | `move_seq`, `radius_nm`, `note` | the tip crashed along the x/y move `move_seq` |
 | `on_sample` | `on_sample` | the current position and all later ones are on / off the sample; the edge is assumed halfway along the last move. Approaches made at the current position count as on / off the sample too. A history starts on the sample. |
 | `delete` | `target_seq` | removes event `target_seq` from the timeline (a wrong remark) |
@@ -54,19 +60,21 @@ Everything is stored in one history file (`*.jsonl`). Replaying the file reprodu
 Example:
 
 ```
-{"format": "cartographer-history", "version": 2, "created": "2026-10-05T17:51:02+02:00"}
+{"format": "cartographer-history", "version": 3, "created": "2026-10-05T17:51:02+02:00"}
 {"seq": 0, "time": "2026-10-05T17:51:02+02:00", "type": "sample", "name": "Au(111) #42", "description": "sputter/anneal 3 cycles"}
-{"seq": 1, "time": "2026-10-05T17:51:02+02:00", "type": "session_start", "step_nm": {"x+": 100.0, "x-": 120.0, "y+": 80.0, "y-": 80.0, "z+": 50.0, "z-": 40.0}, "simulated": false}
-{"seq": 2, "time": "2026-10-05T17:51:02+02:00", "type": "move", "direction": "x+", "nsteps": 10, "amplitude_V": 190.0, "frequency_Hz": 1000.0}
-{"seq": 3, "time": "2026-10-05T17:51:02+02:00", "type": "on_sample", "on_sample": false}
-{"seq": 4, "time": "2026-10-05T17:51:02+02:00", "type": "move", "direction": "x-", "nsteps": 10, "amplitude_V": 190.0, "frequency_Hz": 1000.0}
-{"seq": 5, "time": "2026-10-05T17:51:02+02:00", "type": "move_stop", "nsteps_done": 5}
-{"seq": 6, "time": "2026-10-05T17:51:02+02:00", "type": "approach_start"}
-{"seq": 7, "time": "2026-10-05T17:51:02+02:00", "type": "approach_stop"}
-{"seq": 8, "time": "2026-10-05T17:51:02+02:00", "type": "approach_steps", "direction": "z-", "nsteps": null}
-{"seq": 9, "time": "2026-10-05T17:51:02+02:00", "type": "crash", "move_seq": 4, "radius_nm": 200.0, "note": "current jumped"}
-{"seq": 10, "time": "2026-10-05T17:53:40+02:00", "type": "annotate", "after_seq": 2, "tags": ["clean"], "radius_nm": 100.0, "note": ""}
-{"seq": 11, "time": "2026-10-05T17:54:12+02:00", "type": "delete", "target_seq": 9}
+{"seq": 1, "time": "2026-10-05T17:51:02+02:00", "type": "labels", "labels": [{"id": "clean", "name": "clean", "color": "#2ca02c", "emoji": "", "hidden": false}, {"id": "flat", "name": "flat", "color": "#17a2b8", "emoji": "", "hidden": false}, {"id": "dirty", "name": "dirty", "color": "#8c564b", "emoji": "", "hidden": false}, {"id": "tip shaped", "name": "tip shaped", "color": "#9467bd", "emoji": "", "hidden": false}]}
+{"seq": 2, "time": "2026-10-05T17:51:02+02:00", "type": "session_start", "step_nm": {"x+": 100.0, "x-": 120.0, "y+": 80.0, "y-": 80.0, "z+": 50.0, "z-": 40.0}, "simulated": false}
+{"seq": 3, "time": "2026-10-05T17:51:02+02:00", "type": "move", "direction": "x+", "nsteps": 10, "amplitude_V": 190.0, "frequency_Hz": 1000.0}
+{"seq": 4, "time": "2026-10-05T17:51:02+02:00", "type": "on_sample", "on_sample": false}
+{"seq": 5, "time": "2026-10-05T17:51:02+02:00", "type": "move", "direction": "x-", "nsteps": 10, "amplitude_V": 190.0, "frequency_Hz": 1000.0}
+{"seq": 6, "time": "2026-10-05T17:51:02+02:00", "type": "move_stop", "nsteps_done": 5}
+{"seq": 7, "time": "2026-10-05T17:51:02+02:00", "type": "approach_start"}
+{"seq": 8, "time": "2026-10-05T17:51:02+02:00", "type": "approach_stop"}
+{"seq": 9, "time": "2026-10-05T17:51:02+02:00", "type": "approach_steps", "direction": "z-", "nsteps": null}
+{"seq": 10, "time": "2026-10-05T17:51:02+02:00", "type": "crash", "move_seq": 5, "radius_nm": 200.0, "note": "current jumped"}
+{"seq": 11, "time": "2026-10-05T17:53:40+02:00", "type": "annotate", "after_seq": 3, "tags": ["clean"], "radius_nm": 500.0, "note": ""}
+{"seq": 12, "time": "2026-10-05T17:54:12+02:00", "type": "delete", "target_seq": 10}
+{"seq": 13, "time": "2026-10-05T17:55:30+02:00", "type": "labels", "labels": [{"id": "clean", "name": "clean", "color": "#2ca02c", "emoji": "", "hidden": false}, {"id": "flat", "name": "flat", "color": "#17a2b8", "emoji": "", "hidden": true}, {"id": "dirty", "name": "dirty", "color": "#8c564b", "emoji": "", "hidden": false}, {"id": "tip shaped", "name": "tip shaped", "color": "#9467bd", "emoji": "", "hidden": false}, {"id": "step edge", "name": "step edge", "color": "#000000", "emoji": "📐", "hidden": false}]}
 ```
 
 ## Development
