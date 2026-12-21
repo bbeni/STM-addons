@@ -64,7 +64,8 @@ RULES = """\
 Nanonis motor panel or auto approach: those moves are lost and the map is wrong
 from then on.</li>
 <li>Stop with the <b>STOP</b> button of this window.</li>
-<li>When an approach finishes, enter how many z steps it took.</li>
+<li>When an approach finishes, enter how many z steps it took (not asked with <b>ignore z</b>
+ticked: then the steps count as unknown).</li>
 <li>Press <b>Left the sample</b> / <b>Back on the sample</b> right after the move that crossed the edge.</li>
 <li>Annotate what you find (clean, dirty, ...) and how far around it applies.
 <b>Labels…</b> adds your own labels or hides old ones.</li>
@@ -902,8 +903,19 @@ class MainWindow(QMainWindow):
         self.height_label = QLabel()
         self.height_label.setToolTip("Tip height above the plane fitted through the approaches on the "
                                      "sample (see the 3D view). Coarse steps are not precise: an estimate.")
+        # Intent (2026-12-21): "ignore-z: a tickable flag next to 'ON the sample': it
+        # will never ask how many steps it took. it will just be like the Don't
+        # know answer from the popup and we can chill."
+        self.ignore_z_box = QCheckBox("ignore z")
+        self.ignore_z_box.setToolTip("Don't ask how many steps an approach took: it is recorded as "
+                                     "\"don't know\",\nand the surface is assumed as high as at the "
+                                     "nearest earlier approach.")
+        sample_row = QHBoxLayout()
+        sample_row.addWidget(self.on_sample_label)
+        sample_row.addStretch()
+        sample_row.addWidget(self.ignore_z_box)
         layout.addWidget(self.position_label)
-        layout.addWidget(self.on_sample_label)
+        layout.addLayout(sample_row)
         layout.addWidget(self.height_label)
         return box
 
@@ -1326,7 +1338,7 @@ class MainWindow(QMainWindow):
     def approach_finished(self):
         self.record(ApproachStop())
         direction = self.config["approach"]["direction"]
-        nsteps = self.ask_approach_steps(direction)
+        nsteps = None if self.ignore_z_box.isChecked() else self.ask_approach_steps(direction)
         self.record(ApproachSteps(direction=direction, nsteps=nsteps))
 
     def ask_approach_steps(self, direction):

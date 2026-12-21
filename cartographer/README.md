@@ -20,7 +20,7 @@ The map is only correct if cartographer sees every movement.
 
 1. **Move only with the cartographer buttons.** Don't use the motor panel or the auto-approach button in Nanonis. Cartographer can't see those moves, and the map will be wrong from then on.
 2. **Stop a move with the cartographer Stop button,** not in Nanonis.
-3. **When an approach finishes, enter how many z steps it took.** Nanonis doesn't report this number. If you don't know, the surface is assumed to be as high as at the nearest earlier approach.
+3. **When an approach finishes, enter how many z steps it took.** Nanonis doesn't report this number. If you don't know, the surface is assumed to be as high as at the nearest earlier approach. Tick **ignore z** (next to ON / OFF the sample) to not be asked at all: every approach then counts as "don't know".
 4. **Right after the move that left the sample or reached it, press the sample button.** The edge is assumed to be halfway along that move.
 5. **Annotate what you find:** clean, flat, dirty, tip shaped, or a note, along with how far around it applies (radius). **Labels…** adds your own labels (name, color, optional emoji) and hides old ones. Hidden labels are no longer offered, but what was annotated with them stays.
 6. **If the tip crashed during an x/y move,** mark that move as a crash.
