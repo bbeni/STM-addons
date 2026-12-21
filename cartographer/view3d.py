@@ -9,7 +9,15 @@ The plane is the least-squares fit through the approaches on the sample
 (timeline.surface_fit), drawn over the explored area. z is stretched so that
 the relief shows; the stretch is written in the corner. Drawn with QPainter in
 an orthographic projection, so the STM computer needs no OpenGL.
-Drag to turn, wheel to stretch z, double-click to go back to the start view.
+
+Follow-up (2026-12-21): "scroll wheel just zooms in and out. sample should be
+angled more [so] that x is more horizontal and y is more to behind. when
+grabbed the rotation point will be selected where clicked, maybe in the plane
+of the sample for now. then moving the mouse moves around that point in a
+quaternion like way. let there be three rings around the xyz crosshair that can
+be grabbed to rotate only around one axis." The view is a free rotation (a
+matrix, kept orthonormal: no angle limits, no gimbal lock) about an anchor
+point that stays put on screen. Double-click goes back to the start view.
 """
 
 import math
@@ -23,13 +31,47 @@ from PyQt5.QtWidgets import QWidget
 from shapes import blob, length_text, tip_path, translucent
 from timeline import label_lookup, surface_fit
 
-START_VIEW_deg = (45.0, 28.0)  # azimuth (from the front toward the right), elevation
-ELEVATION_LIMITS_deg = (5.0, 89.0)
-MIN_SPAN_nm = 2000  # never zoom in closer than this, as on the map
+# azimuth from the front toward the right, and elevation: x runs nearly level, y away
+START_VIEW_deg = (20.0, 30.0)
+MIN_SPAN_nm = 2000  # fitting never zooms in closer than this, as on the map
 Z_SHARE = 0.5  # z is stretched to fill this share of the x/y extent
 Z_STRETCH_LIMITS = (1e-3, 1e4)
 MARGIN_px = 22
 TIP_SCALE = 0.6
+ZOOM_STEP = 1.2  # per notch of the wheel
+GIZMO_px = 34  # radius of the rings around the axes in the corner
+RING_REACH_px = 6  # how close to a ring a press grabs it
+AXES = (("x", "#d62728"), ("y", "#2ca02c"), ("z", "#1f6fb4"))
+
+
+def start_rotation():
+    """World (z stretched) to view: rows point right, up and toward the viewer."""
+    azimuth, elevation = (math.radians(angle) for angle in START_VIEW_deg)
+    return np.array([
+        [math.cos(azimuth), math.sin(azimuth), 0.0],
+        [-math.sin(azimuth) * math.sin(elevation), math.cos(azimuth) * math.sin(elevation), math.cos(elevation)],
+        [math.sin(azimuth) * math.cos(elevation), -math.cos(azimuth) * math.cos(elevation), math.sin(elevation)],
+    ])
+
+
+def turn(axis, angle):
+    """Rotation by angle (rad) about axis, right-handed (Rodrigues)."""
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    cross = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    return np.eye(3) + math.sin(angle) * cross + (1 - math.cos(angle)) * cross @ cross
+
+
+def ring(axis):
+    """Unit circle around a world axis: points and their tangents (the way a
+    positive turn about the axis moves them)."""
+    angles = np.linspace(0, 2 * math.pi, 73)
+    points = np.zeros((len(angles), 3))
+    others = [i for i in range(3) if i != axis]
+    points[:, others[0]], points[:, others[1]] = np.cos(angles), np.sin(angles)
+    return points, np.cross(np.eye(3)[axis], points)
+
+
+RINGS = [ring(axis) for axis in range(3)]
 
 
 def nice_step(span):
@@ -66,6 +108,7 @@ class Scene:
     tips: list = field(default_factory=list)  # (apex, color)
     gap: tuple = None  # (apex, foot, text)
     info: str = ""
+    plane: tuple = (0.0, 0.0, 0.0)  # z = slope_x * x + slope_y * y + offset: where a press picks its point
     center: np.ndarray = None
     z_scale: float = 1.0
     points: np.ndarray = None  # everything, for fitting the view
@@ -76,13 +119,23 @@ class View3D(QWidget):
         super().__init__()
         self.colors = config["colors"]
         self.margin_nm = config["map"]["cloud_radius_nm"]
-        self.azimuth_deg, self.elevation_deg = START_VIEW_deg
-        self.z_stretch = 1.0  # from the wheel, on top of the automatic stretch
         self.scene = None
-        self.drag = None  # (mouse position, azimuth, elevation) at the press
+        # The camera: anchor_nm is drawn at anchor_px; turning keeps it there.
+        self.rotation = start_rotation()
+        self.anchor_nm = np.zeros(3)
+        self.anchor_px = np.zeros(2)
+        self.px_per_nm = 1.0
+        self.z_stretch = 1.0
+        self.auto_fit = True  # fit after every change, until the user turns or zooms
+        self.drag = None  # ("turn",) or ("ring", axis, index of the ring point grabbed)
+        self.last_px = None  # mouse position during a drag
+        self.hover_ring = None
+        self.setMouseTracking(True)  # to light up a ring under the mouse
         self.setMinimumSize(160, 140)
-        self.setToolTip("3D view from the front right, above.\n"
-                        "Drag to turn, wheel to stretch z, double-click for the start view.\n"
+        self.setToolTip("3D view, from the front right above.\n"
+                        "Drag: turn about the point grabbed on the sample plane.\n"
+                        "Drag a ring at the bottom left: turn about that axis only.\n"
+                        "Wheel: zoom. Double-click: start view.\n"
                         "Black dots: approaches, with a line to the fitted plane.\n"
                         "The dotted line under the tip is its estimated height above the surface.")
 
@@ -94,6 +147,7 @@ class View3D(QWidget):
         surface = surface_fit(state.approaches)
         scene.surface_known = surface is not None
         flight_nm = state.z_nm  # without a surface, everything is drawn at the tip's height
+        scene.plane = (surface.slope_x, surface.slope_y, surface.offset_nm) if surface else (0.0, 0.0, flight_nm)
 
         def height_nm(x_nm, y_nm):
             return surface.z_nm(x_nm, y_nm) if surface else flight_nm
@@ -158,41 +212,54 @@ class View3D(QWidget):
         span_z_nm = high[2] - low[2]
         scene.z_scale = Z_SHARE * span_xy_nm / span_z_nm if span_z_nm > 0 else 1.0
         scene.z_scale = min(max(scene.z_scale, Z_STRETCH_LIMITS[0]), Z_STRETCH_LIMITS[1])
+        if self.auto_fit:  # once the user has turned or zoomed, the stretch stays as it was
+            self.z_stretch = scene.z_scale
         self.scene = scene
         self.update()
 
-    # --- drawing -------------------------------------------------------------
+    # --- camera --------------------------------------------------------------
 
-    def axes(self):
-        """Screen directions (right, up) of the world axes for the current view."""
-        azimuth, elevation = math.radians(self.azimuth_deg), math.radians(self.elevation_deg)
-        right = np.array([math.cos(azimuth), math.sin(azimuth), 0.0])
-        up = np.array([-math.sin(azimuth) * math.sin(elevation),
-                       math.cos(azimuth) * math.sin(elevation), math.cos(elevation)])
-        return right, up
+    def to_view(self, points):
+        """Points in nm to view coordinates (right, up, toward the viewer), around the anchor."""
+        stretch = np.array([1.0, 1.0, self.z_stretch])
+        return ((np.asarray(points, dtype=float).reshape(-1, 3) - self.anchor_nm) * stretch) @ self.rotation.T
 
-    def projector(self):
-        """A function from points in nm to QPointFs, fitting the scene into the widget."""
-        scene = self.scene
-        right, up = self.axes()
-        stretch = np.array([1.0, 1.0, scene.z_scale * self.z_stretch])
+    def to_screen(self, points):
+        view = self.to_view(points)
+        return self.anchor_px + self.px_per_nm * np.column_stack([view[:, 0], -view[:, 1]])
 
-        def flat(points):
-            shifted = (np.asarray(points, dtype=float).reshape(-1, 3) - scene.center) * stretch
-            return np.column_stack([shifted @ right, -(shifted @ up)])
+    def project(self, points):
+        return [QPointF(*p) for p in self.to_screen(points)]
 
-        everything = flat(scene.points)
-        low, high = everything.min(axis=0), everything.max(axis=0)
+    def fit(self):
+        """Zoom and centre so that the whole scene fits, below the text."""
+        self.anchor_nm = self.scene.center
+        view = self.to_view(self.scene.points)
+        flat = np.column_stack([view[:, 0], -view[:, 1]])
+        low, high = flat.min(axis=0), flat.max(axis=0)
         size = np.maximum(high - low, 1e-9)
         # room at the top for the text and for a tip drawn at the highest point
         top_px = 2 * self.fontMetrics().lineSpacing() + 12 + TIP_SCALE * tip_path().boundingRect().height()
         width_px, height_px = self.width() - 2 * MARGIN_px, self.height() - top_px - MARGIN_px
-        px_per_unit = min(width_px / size[0], height_px / size[1])
-        offset = np.array([MARGIN_px + width_px / 2, top_px + height_px / 2]) - px_per_unit * (low + high) / 2
+        self.px_per_nm = min(width_px / size[0], height_px / size[1])
+        self.anchor_px = np.array([MARGIN_px + width_px / 2, top_px + height_px / 2]) - self.px_per_nm * (low + high) / 2
 
-        def project(points):
-            return [QPointF(*p) for p in flat(points) * px_per_unit + offset]
-        return project
+    def plane_point(self, position):
+        """The point of the sample plane under a screen position, kept within the scene."""
+        slope_x, slope_y, offset_nm = self.scene.plane
+        stretch = np.array([1.0, 1.0, self.z_stretch])
+        across_px = (np.array([position.x(), position.y()]) - self.anchor_px) / self.px_per_nm
+        base = self.anchor_nm + self.rotation.T @ np.array([across_px[0], -across_px[1], 0.0]) / stretch
+        along = self.rotation.T @ np.array([0.0, 0.0, 1.0]) / stretch  # the line of sight
+        above = slope_x * base[0] + slope_y * base[1] + offset_nm - base[2]
+        rate = slope_x * along[0] + slope_y * along[1] - along[2]
+        point = base - above / rate * along if abs(rate) > 1e-12 else self.scene.center.copy()
+        low, high = self.scene.points.min(axis=0), self.scene.points.max(axis=0)
+        point[:2] = np.clip(point[:2], low[:2], high[:2])  # looking along the plane, it hits far away
+        point[2] = slope_x * point[0] + slope_y * point[1] + offset_nm
+        return point
+
+    # --- drawing -------------------------------------------------------------
 
     def paintEvent(self, _):
         painter = QPainter(self)
@@ -200,7 +267,9 @@ class View3D(QWidget):
         painter.fillRect(self.rect(), Qt.white)
         if self.scene is None:
             return
-        scene, project = self.scene, self.projector()
+        if self.auto_fit and self.drag is None:  # a drag keeps its anchor
+            self.fit()
+        scene, project = self.scene, self.project
         sample_color = self.colors["sample_cloud"]
 
         patch = QPainterPath()
@@ -259,50 +328,136 @@ class View3D(QWidget):
             painter.drawPath(QTransform().translate(screen_apex.x(), screen_apex.y())
                              .scale(TIP_SCALE, TIP_SCALE).map(tip_path()))
 
-        self.draw_axes(painter)
-        stretch = scene.z_scale * self.z_stretch
+        if self.drag and self.drag[0] == "turn":  # the point turned about
+            center = QPointF(*self.anchor_px)
+            painter.setPen(QPen(QColor("#444444"), 1.5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(center, 4, 4)
+            for dx, dy in ((1, 0), (0, 1)):
+                painter.drawLine(center - QPointF(9 * dx, 9 * dy), center + QPointF(9 * dx, 9 * dy))
+
+        self.draw_gizmo(painter)
         grid = f"grid {length_text(scene.grid_step_nm)}" if scene.grid else ""
         painter.setPen(QColor("#444444"))
         painter.drawText(QRectF(8, 4, self.width() - 16, 2 * self.fontMetrics().lineSpacing() + 4),
-                         Qt.AlignLeft, f"z ×{stretch:.2g}   {grid}\n{scene.info}")
+                         Qt.AlignLeft, f"z ×{self.z_stretch:.2g}   {grid}\n{scene.info}")
 
-    def draw_axes(self, painter):
-        """x, y, z arrows in the bottom left corner, turning with the view."""
-        right, up = self.axes()
-        origin = QPointF(34, self.height() - 34)
+    def gizmo_center(self):
+        return np.array([GIZMO_px + 12, self.height() - GIZMO_px - 12])
+
+    def gizmo_screen(self, points):
+        view = np.asarray(points) @ self.rotation.T
+        return self.gizmo_center() + GIZMO_px * np.column_stack([view[:, 0], -view[:, 1]])
+
+    def draw_gizmo(self, painter):
+        """x, y, z in the bottom left corner, turning with the view, each with a
+        ring to turn about it. The far half of a ring is faint."""
+        active = self.drag[1] if self.drag and self.drag[0] == "ring" else self.hover_ring
+        for axis, (_, color) in enumerate(AXES):
+            points, _ = RINGS[axis]
+            depth = (points @ self.rotation.T)[:, 2]
+            screen = self.gizmo_screen(points)
+            width = 3.0 if axis == active else 1.6
+            for k in range(len(points) - 1):
+                near = depth[k] + depth[k + 1] >= 0
+                painter.setPen(QPen(translucent(color, 230 if near else 70), width if near else 1.0))
+                painter.drawLine(QPointF(*screen[k]), QPointF(*screen[k + 1]))
+
+        center = QPointF(*self.gizmo_center())
         font = painter.font()
         font.setPointSizeF(font.pointSizeF() * 0.85)
         painter.setFont(font)
-        for name, unit, color in (("x", (1, 0, 0), "#d62728"), ("y", (0, 1, 0), "#2ca02c"),
-                                  ("z", (0, 0, 1), "#1f6fb4")):
-            direction = QPointF(np.dot(unit, right), -np.dot(unit, up))
+        for axis, (name, color) in enumerate(AXES):
+            view = self.rotation[:, axis]
+            direction = QPointF(view[0], -view[1])
+            tip = center + direction * 0.6 * GIZMO_px
             painter.setPen(QPen(QColor(color), 1.8))
-            painter.drawLine(origin, origin + direction * 20)
-            painter.drawText(QRectF(origin + direction * 29 - QPointF(8, 9), QSizeF(16, 18)), Qt.AlignCenter, name)
+            painter.drawLine(center, tip)
+            label = QRectF(tip + direction * 9 - QPointF(7, 8), QSizeF(14, 16))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(translucent("#ffffff", 210)))  # readable over the rings
+            painter.drawEllipse(label)
+            painter.setPen(QColor(color))
+            painter.drawText(label, Qt.AlignCenter, name)
+
+    def ring_at(self, position):
+        """(axis, index of the nearest ring point) of the ring within reach, or None."""
+        best = None
+        for axis in range(3):
+            distances = np.hypot(*(self.gizmo_screen(RINGS[axis][0]) - [position.x(), position.y()]).T)
+            index = int(distances.argmin())
+            if distances[index] <= RING_REACH_px and (best is None or distances[index] < best[0]):
+                best = (distances[index], axis, index)
+        return best[1:] if best else None
 
     # --- mouse ---------------------------------------------------------------
 
     def mousePressEvent(self, event):
-        self.drag = (event.pos(), self.azimuth_deg, self.elevation_deg)
+        if self.scene is None or event.button() != Qt.LeftButton:
+            return
+        self.last_px = event.pos()
+        grabbed = self.ring_at(event.pos())
+        if grabbed:
+            self.drag = ("ring", *grabbed)
+        else:
+            # turn about the point of the plane under the mouse: anchor the camera
+            # there, which leaves the picture as it is
+            pivot = self.plane_point(event.pos())
+            self.anchor_px = self.to_screen([pivot])[0]
+            self.anchor_nm = pivot
+            self.drag = ("turn",)
+        self.setCursor(Qt.ClosedHandCursor)
+        self.update()
 
     def mouseMoveEvent(self, event):
         if self.drag is None:
+            hover = self.ring_at(event.pos()) if self.scene else None
+            hover = hover[0] if hover else None
+            if hover != self.hover_ring:
+                self.hover_ring = hover
+                self.setCursor(Qt.OpenHandCursor if hover is not None else Qt.ArrowCursor)
+                self.update()
             return
-        start, azimuth_deg, elevation_deg = self.drag
-        delta = event.pos() - start
-        self.azimuth_deg = azimuth_deg - 0.5 * delta.x()
-        self.elevation_deg = min(max(elevation_deg + 0.4 * delta.y(), ELEVATION_LIMITS_deg[0]),
-                                 ELEVATION_LIMITS_deg[1])
+        delta = np.array([event.pos().x() - self.last_px.x(), event.pos().y() - self.last_px.y()], dtype=float)
+        self.last_px = event.pos()
+        if not delta.any():
+            return
+        self.auto_fit = False
+        if self.drag[0] == "turn":
+            # like a ball under the mouse: about the screen axis across the drag;
+            # dragging over the whole view turns half a turn
+            angle = np.linalg.norm(delta) * math.pi / min(self.width(), self.height())
+            self.rotation = turn((delta[1], delta[0], 0.0), angle) @ self.rotation
+        else:
+            _, axis, index = self.drag
+            # how the grabbed ring point moves on screen per radian, so the ring follows the mouse
+            view = self.rotation @ RINGS[axis][1][index]
+            along = np.array([view[0], -view[1]])
+            angle = delta @ along / (GIZMO_px * max(along @ along, 0.1))
+            self.rotation = self.rotation @ turn(np.eye(3)[axis], angle)
+        u, _, vt = np.linalg.svd(self.rotation)  # keep it a pure rotation despite rounding
+        self.rotation = u @ vt
         self.update()
 
     def mouseReleaseEvent(self, _):
         self.drag = None
+        self.setCursor(Qt.ArrowCursor)
+        self.update()
 
     def mouseDoubleClickEvent(self, _):
-        self.azimuth_deg, self.elevation_deg = START_VIEW_deg
-        self.z_stretch = 1.0
+        self.rotation = start_rotation()
+        self.auto_fit = True
+        if self.scene is not None:
+            self.z_stretch = self.scene.z_scale
         self.update()
 
     def wheelEvent(self, event):
-        self.z_stretch = min(max(self.z_stretch * 1.2 ** (event.angleDelta().y() / 120), 1e-2), 1e2)
+        """Zoom, keeping the point under the mouse in place."""
+        if self.scene is None:
+            return
+        factor = ZOOM_STEP ** (event.angleDelta().y() / 120)
+        mouse = np.array([event.pos().x(), event.pos().y()], dtype=float)
+        self.anchor_px = mouse + (self.anchor_px - mouse) * factor
+        self.px_per_nm *= factor
+        self.auto_fit = False
         self.update()

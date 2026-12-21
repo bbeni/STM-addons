@@ -4,6 +4,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from config import DEFAULT_CONFIG, load_config
 from history import (
     DEFAULT_LABELS, FORMAT_VERSION, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
@@ -261,6 +263,34 @@ class SurfaceTest(unittest.TestCase):
         self.assertIsNone(surface_fit([self.approach(0, 0, 5, on_sample=False),
                                        self.approach(0, 0, 5, z_assumed=True),
                                        self.approach(0, 0, None)]))
+
+
+class View3DTest(unittest.TestCase):
+    """The turning maths of the 3D view (no window needed)."""
+
+    def test_turn_is_a_rotation(self):
+        from view3d import turn
+        rotation = turn((1, 2, 3), 0.7)
+        self.assertTrue(np.allclose(rotation @ rotation.T, np.eye(3)))
+        self.assertTrue(np.allclose(turn((0, 0, 1), np.pi / 2) @ (1, 0, 0), (0, 1, 0)))  # right-handed
+
+    def test_ring_tangents_follow_a_positive_turn(self):
+        from view3d import ring, turn
+        for axis in range(3):
+            points, tangents = ring(axis)
+            turned = points @ turn(np.eye(3)[axis], 1e-6).T
+            self.assertTrue(np.allclose((turned - points) / 1e-6, tangents, atol=1e-5))
+
+    def test_start_view_x_level_y_away(self):
+        # Intent (2026-12-21): "x is more in horizontal and y is more to behind"
+        from view3d import start_rotation
+        rotation = start_rotation()
+        x_right, x_up = rotation[0, 0], rotation[1, 0]
+        y_up, y_away = rotation[1, 1], -rotation[2, 1]
+        self.assertGreater(x_right, 3 * abs(x_up))
+        self.assertGreater(y_up, 0)
+        self.assertGreater(y_away, 0)
+        self.assertTrue(np.allclose(rotation @ rotation.T, np.eye(3)))
 
 
 class ReplayTest(unittest.TestCase):

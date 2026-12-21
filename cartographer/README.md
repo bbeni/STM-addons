@@ -30,7 +30,7 @@ On the map, the dashed path has an arrow in the middle of each move. Black dots 
 
 In the timeline, moves in a row in the same direction at the same amplitude and frequency are shown as one line, e.g. `z+ 110 steps [2 moves]`. Open it with the arrow to see each move. The file keeps every move.
 
-The 3D view left of the timeline looks at the tip from the front right, above. The blue plane is fitted through the approaches on the sample and covers the area explored. Each approach is a black dot with a line to the plane, and the dotted line under the tip gives its height above the plane. With three approaches that are not in a line, the tilt of the sample is written at the top. z is stretched so that the relief shows, by the factor shown. Drag to turn, use the wheel to stretch z, double-click to reset. The height above the surface is also shown with the tip position. It is an estimate from coarse steps.
+The 3D view left of the timeline looks at the tip from the front right, above. The blue plane is fitted through the approaches on the sample and covers the area explored. Each approach is a black dot with a line to the plane, and the dotted line under the tip gives its height above the plane. With three approaches that are not in a line, the tilt of the sample is written at the top. z is stretched so that the relief shows, by the factor shown. Drag to turn freely about the point of the sample plane you grabbed (a crosshair marks it). Drag one of the three rings around the x, y, z axes at the bottom left to turn about that axis only. The wheel zooms, and a double-click goes back to the start view. The height above the surface is also shown with the tip position. It is an estimate from coarse steps.
 
 ## History file
 
