@@ -9,7 +9,7 @@ import numpy as np
 from config import DEFAULT_CONFIG, load_config
 from history import (
     DEFAULT_LABELS, FORMAT_VERSION, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    Delete, Edit, HistoryError, HistoryFile, Label, Labels, Move, MoveStop, OnSample, Sample,
+    Delete, Edit, HistoryError, HistoryFile, Label, Labels, Move, MoveStop, Sample,
     SessionStart, default_labels, read_history,
 )
 from timeline import (
@@ -28,10 +28,10 @@ def example_events():
     return [
         SessionStart(step_nm=STEP_NM),                      # 0: starts on sample
         move("x+", 10),                                     # 1: x = 1000
-        OnSample(on_sample=False),                          # 2: left during move 1
+        ApproachStop(on_sample=False),                      # 2: an approach here found the plate
         move("y+", 5),                                      # 3: y = 400
         ApproachStart(),                                    # 4
-        ApproachStop(),                                     # 5
+        ApproachStop(on_sample=False),                      # 5
         ApproachSteps(direction="z-", nsteps=100),          # 6: z = -4000
         Annotate(tags=["dirty"], radius_nm=100.0),          # 7
         move("z+", 20),                                     # 8: z = -3000
@@ -78,7 +78,7 @@ class FileFormatTest(TempDirTest):
         self.path.write_text(
             json.dumps({"format": "cartographer-history", "version": 1}) + "\n"
             + '{"seq": 0, "time": "2026-10-05T17:51:02+02:00", "type": "sample", "name": "Au(111)", "description": ""}\n')
-        self.assertEqual(read_history(self.path)[0].name, "Au(111)")
+        self.assertEqual(HistoryFile(self.path).events[0].name, "Au(111)")
 
     def test_after_seq_written_only_when_set(self):
         history = HistoryFile(self.path)
@@ -127,14 +127,20 @@ class UpgradeTest(TempDirTest):
         header = json.loads(self.path.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual((header["version"], header["upgrades"][0]["from"]), (FORMAT_VERSION, 3))
 
-    def test_old_approaches_keep_their_sample_flag(self):
-        """An approach, "left the sample" pressed after it and deleted again, one
-        added later before the next approach: replayed as before the upgrade,
-        and version 4 edits work on top."""
+    def old_file(self, version, *lines):
         step = '{"x+": 100.0, "x-": 100.0, "y+": 100.0, "y-": 100.0, "z+": 100.0, "z-": 100.0}'
-        lines = [
-            '{"seq": 0, "time": "t", "type": "sample", "name": "Au(111)", "description": ""}',
-            '{"seq": 1, "time": "t", "type": "session_start", "step_nm": %s, "simulated": true}' % step,
+        head = ['{"seq": 0, "time": "t", "type": "sample", "name": "Au(111)", "description": ""}',
+                '{"seq": 1, "time": "t", "type": "session_start", "step_nm": %s, "simulated": true}' % step]
+        self.write(version, "\n".join(head + list(lines)) + "\n")
+
+    def test_old_approaches_keep_their_sample_flag(self):
+        """Intent (2026-12-21): the migration "goes through old files history and
+        selects the appropriate flag, and [...] removes the events that say when
+        left sample". An approach, "left the sample" pressed after it and deleted
+        again, one added later before the next approach, a remark inserted right
+        after that one."""
+        self.old_file(
+            3,
             '{"seq": 2, "time": "t", "type": "move", "direction": "x+", "nsteps": 10, "amplitude_V": 1.0, "frequency_Hz": 1.0}',
             '{"seq": 3, "time": "t", "type": "approach_start"}',
             '{"seq": 4, "time": "t", "type": "approach_stop"}',
@@ -146,18 +152,68 @@ class UpgradeTest(TempDirTest):
             '{"seq": 10, "time": "t", "type": "approach_steps", "direction": "z-", "nsteps": 50}',
             '{"seq": 11, "time": "t", "type": "delete", "target_seq": 6}',
             '{"seq": 12, "time": "t", "type": "on_sample", "after_seq": 7, "on_sample": false}',
-        ]
-        self.write(3, "\n".join(lines) + "\n")
+            '{"seq": 13, "time": "t", "type": "annotate", "after_seq": 12, "tags": ["dirty"], "radius_nm": 1.0, "note": ""}',
+        )
         history = HistoryFile(self.path)
+        lines = [json.loads(line) for line in self.path.read_text().splitlines()]
+        self.assertEqual(lines[0]["upgrades"][0]["removed"], [6, 11, 12])
+        self.assertNotIn("on_sample", [line.get("type") for line in lines])
+        self.assertEqual({line["seq"]: line["on_sample"] for line in lines if line.get("type") == "approach_stop"},
+                         {4: True, 9: False})
+        self.assertEqual([e.seq for e in arrange(history.events)], [0, 1, 2, 3, 4, 5, 7, 13, 8, 9, 10])
+        self.assertEqual(history.events[-1].after_seq, 7)  # followed the event before the one taken out
+
+        backup = self.path.with_name(self.path.name + ".v3-backup")
+        self.assertEqual(lines[0]["upgrades"][0]["backup"], backup.name)
+        self.assertEqual(len(backup.read_text().splitlines()), 15)  # the original, as it was
+
         state = replay(arrange(history.events))
         self.assertEqual([a.on_sample for a in state.approaches], [True, False])
-        self.assertEqual([v.on_sample for v in state.visits], [True, True, False])
+        history.append(Edit(target_seq=4, changes={"on_sample": False}))  # the first one was on the plate
+        self.assertEqual([a.on_sample for a in replay(arrange(read_history(self.path))).approaches], [False, False])
 
-        history.append(Edit(target_seq=3, changes={"on_sample": False}))  # the first one was on the plate
-        history.append(OnSample(on_sample=True))  # here it is the sample after all
-        state = replay(arrange(read_history(self.path)))
-        self.assertEqual([a.on_sample for a in state.approaches], [False, True])
-        self.assertEqual([v.on_sample for v in state.visits], [True, True, True])
+    def test_version_4_approach_set_alone(self):
+        """An approach set alone (version 4), also by an edit, keeps that flag."""
+        self.old_file(
+            4,
+            '{"seq": 2, "time": "t", "type": "approach_start", "on_sample": false}',
+            '{"seq": 3, "time": "t", "type": "approach_stop"}',
+            '{"seq": 4, "time": "t", "type": "move", "direction": "x+", "nsteps": 10, "amplitude_V": 1.0, "frequency_Hz": 1.0}',
+            '{"seq": 5, "time": "t", "type": "approach_start", "on_sample": null}',
+            '{"seq": 6, "time": "t", "type": "approach_stop"}',
+            '{"seq": 7, "time": "t", "type": "on_sample", "on_sample": false}',
+            '{"seq": 8, "time": "t", "type": "edit", "target_seq": 5, "changes": {"on_sample": true}}',
+        )
+        history = HistoryFile(self.path)
+        self.assertEqual([(e.seq, e.on_sample) for e in history.events if isinstance(e, ApproachStop)],
+                         [(3, False), (6, True)])
+        self.assertEqual([e.seq for e in history.events], [0, 1, 2, 3, 4, 5, 6])
+
+    def test_upgrade_without_changes_keeps_no_backup(self):
+        self.write(2)
+        HistoryFile(self.path)
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.path])
+
+    def test_reanchors_as_the_timeline_was_then(self):
+        """Inserted after an on_sample whose neighbour before it was deleted later."""
+        self.old_file(
+            3,
+            '{"seq": 2, "time": "t", "type": "approach_start"}',
+            '{"seq": 3, "time": "t", "type": "approach_stop"}',
+            '{"seq": 4, "time": "t", "type": "approach_steps", "direction": "z-", "nsteps": 3}',
+            '{"seq": 5, "time": "t", "type": "on_sample", "on_sample": false}',
+            '{"seq": 6, "time": "t", "type": "annotate", "after_seq": 5, "tags": [], "radius_nm": 1.0, "note": "a"}',
+            '{"seq": 7, "time": "t", "type": "annotate", "after_seq": 4, "tags": [], "radius_nm": 1.0, "note": "b"}',
+            '{"seq": 8, "time": "t", "type": "delete", "target_seq": 4}',
+        )
+        history = HistoryFile(self.path)
+        self.assertEqual([e.seq for e in arrange(history.events)], [0, 1, 2, 3, 7, 6])
+
+    def test_seqs_continue_after_a_gap(self):
+        self.old_file(3, '{"seq": 2, "time": "t", "type": "on_sample", "on_sample": false}')
+        history = HistoryFile(self.path)
+        self.assertEqual(history.append(move("x+", 1)).seq, 3)
+        self.assertEqual([e.seq for e in read_history(self.path)], [0, 1, 3])
 
     def test_version_1_upgrades_and_continues(self):
         self.write(1)
@@ -172,10 +228,11 @@ class UpgradeTest(TempDirTest):
         self.assertEqual(state.labels, list(DEFAULT_LABELS))
         self.assertEqual(label_lookup(state)("dirty").color, "#8c564b")
 
-    def test_reading_changes_nothing(self):
+    def test_reading_alone_changes_nothing(self):
         self.write(2)
         before = self.path.read_bytes()
-        read_history(self.path)
+        with self.assertRaisesRegex(HistoryError, "upgrades it"):
+            read_history(self.path)
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_current_version_is_not_rewritten(self):
@@ -201,8 +258,8 @@ class ReadmeTest(TempDirTest):
         self.assertEqual(json.loads(example.splitlines()[0])["version"], FORMAT_VERSION)
         state = replay(arrange(read_history(self.path)))
         self.assertEqual(state.marks[0].tags, ["clean"])
-        approach, = state.approaches
-        self.assertTrue(approach.on_sample and approach.on_sample_fixed)
+        self.assertEqual([(a.seq, a.on_sample) for a in state.approaches], [(3, True), (18, True), (10, False)])
+        self.assertEqual(state.crashes, [])
 
 
 class LabelsTest(TempDirTest):
@@ -381,38 +438,49 @@ class EditTest(TempDirTest):
 
 
 class ApproachOnSampleTest(unittest.TestCase):
-    """Intent (2026-12-21): the on sample flag can be removed for certain approach
-    events, only locally."""
+    """Intent (2026-12-21): "we just want to use the flag on approach stopped"."""
 
     def replay(self, events):
         for seq, event in enumerate(events):
             event.seq = seq
         return replay(arrange(events))
 
-    def test_approach_alone_off_the_sample(self):
-        state = self.replay([SessionStart(step_nm=STEP_NM), ApproachStart(on_sample=False), ApproachStop(),
-                             move("x+", 10), ApproachStart(), ApproachStop()])
+    def test_the_stop_says_where_it_was(self):
+        state = self.replay([SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(on_sample=False),
+                             move("x+", 10), ApproachStart(), ApproachStop(on_sample=True)])
         self.assertEqual([a.on_sample for a in state.approaches], [False, True])
+        self.assertEqual([v.on_sample for v in state.visits], [False, True])  # halfway between: the edge
         self.assertTrue(state.on_sample)
-        self.assertTrue(all(v.on_sample for v in state.visits))
 
-    def test_later_on_sample_event_leaves_it(self):
-        state = self.replay([SessionStart(step_nm=STEP_NM), move("x+", 10), ApproachStart(on_sample=True),
-                             ApproachStop(), OnSample(on_sample=False)])
-        self.assertTrue(state.approaches[0].on_sample)
-        self.assertFalse(state.visits[-1].on_sample)
+    def test_the_path_follows_the_last_approach(self):
+        state = self.replay([SessionStart(step_nm=STEP_NM), move("x+", 10), ApproachStart(),
+                             ApproachStop(on_sample=False), move("y+", 5), move("x-", 5)])
+        self.assertEqual([v.on_sample for v in state.visits], [True, False, False, False])
+        self.assertFalse(state.on_sample)
 
-    def test_edit_takes_an_approach_out_of_the_surface(self):
-        events = [SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(),
-                  ApproachSteps(direction="z-", nsteps=100)]
+    def test_running_approach_is_as_the_one_before(self):
+        events = [SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(on_sample=False), ApproachStart()]
+        running = self.replay(events).approaches[-1]
+        self.assertFalse(running.done or running.on_sample)
+
+    def test_editing_one_approach_changes_only_it(self):
+        events = [SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(on_sample=True),
+                  ApproachSteps(direction="z-", nsteps=100), move("x+", 10), ApproachStart(),
+                  ApproachStop(on_sample=True)]
         self.assertIsNotNone(surface_fit(self.replay(list(events)).approaches))
-        events.append(Edit(target_seq=1, changes={"on_sample": False}))
-        self.assertIsNone(surface_fit(self.replay(events).approaches))
+        events.append(Edit(target_seq=2, changes={"on_sample": False}))
+        state = self.replay(events)
+        self.assertEqual([a.on_sample for a in state.approaches], [False, True])
+        self.assertIsNone(surface_fit(state.approaches))  # the only counted one is out
 
-    def test_old_approach_lines_have_no_flag(self):
-        from history import event_from_dict
-        event = event_from_dict({"seq": 3, "time": "t", "type": "approach_start"})
-        self.assertIsNone(event.on_sample)
+    def test_stop_added_by_hand_is_an_approach(self):
+        """Intent (2026-12-21): "add event feature to manually modify timeline"."""
+        events = [SessionStart(step_nm=STEP_NM), move("x+", 10), move("y+", 5)]
+        events.append(ApproachStop(on_sample=False, after_seq=1))
+        state = self.replay(events)
+        approach, = state.approaches
+        self.assertEqual((approach.x_nm, approach.y_nm, approach.done, approach.on_sample), (1000, 0, True, False))
+        self.assertEqual([v.on_sample for v in state.visits], [True, False, False])
 
 
 class ShapesTest(unittest.TestCase):
@@ -501,11 +569,11 @@ class ReplayTest(unittest.TestCase):
     def test_unknown_approach_steps_assume_closest_height(self):
         events = [
             SessionStart(step_nm=STEP_NM),
-            ApproachStart(), ApproachStop(),
+            ApproachStart(), ApproachStop(on_sample=True),
             ApproachSteps(direction="z-", nsteps=100),      # surface at z = -4000
             move("z+", 20),                                 # z = -3000
             move("x+", 10),
-            ApproachStart(), ApproachStop(),
+            ApproachStart(), ApproachStop(on_sample=True),
             ApproachSteps(direction="z-", nsteps=None),     # don't know
         ]
         for seq, event in enumerate(events):
@@ -515,7 +583,7 @@ class ReplayTest(unittest.TestCase):
         self.assertTrue(state.approaches[-1].z_assumed)
 
     def test_unknown_approach_steps_without_earlier_approach(self):
-        events = [SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(),
+        events = [SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(on_sample=True),
                   ApproachSteps(direction="z-", nsteps=None)]
         for seq, event in enumerate(events):
             event.seq = seq
@@ -530,8 +598,7 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(path_to(state, target), [("x+", 65535), ("x+", 10)])
 
     def test_approach_done_and_on_sample(self):
-        events = [SessionStart(step_nm=STEP_NM), move("x+", 10), ApproachStart(),
-                  ApproachStop(), OnSample(on_sample=False)]  # found plate, then said so
+        events = [SessionStart(step_nm=STEP_NM), move("x+", 10), ApproachStart(), ApproachStop(on_sample=False)]
         for seq, event in enumerate(events):
             event.seq = seq
         self.assertFalse(replay(events[:3]).approaches[0].done)
@@ -579,17 +646,25 @@ class ArrangeTest(unittest.TestCase):
         clean = [m for m in replay(timeline).marks if m.tags == ["clean"]][0]
         self.assertEqual((clean.x_nm, clean.y_nm), (1000, 0))
 
-    def test_insert_on_sample_in_the_past(self):
+    def test_insert_approach_in_the_past(self):
         self.number()
-        self.add(Delete(target_seq=2))  # "left the sample" was pressed one move too early
-        self.add(OnSample(on_sample=False, after_seq=3))
-        visits = replay(arrange(self.events)).visits
-        self.assertEqual([v.on_sample for v in visits], [True, True, False, False])
+        self.add(ApproachStop(on_sample=True, after_seq=3))  # made in Nanonis, after the y move
+        approaches = replay(arrange(self.events)).approaches
+        self.assertEqual([(a.x_nm, a.y_nm, a.on_sample) for a in approaches],
+                         [(1000, 0, False), (1000, 400, True), (1000, 400, False)])
 
-    def test_moves_cannot_be_inserted(self):
+    def test_moves_added_by_hand(self):
+        """A move made outside cartographer is added; added by hand, it can be deleted."""
         self.number()
         self.add(move("x+", 1))
         self.events[-1].after_seq = 1
+        self.assertEqual(replay(arrange(self.events)).xy_nm, (500, 400))
+        self.add(Delete(target_seq=12))
+        self.assertEqual(replay(arrange(self.events)).xy_nm, (400, 400))
+
+    def test_approach_start_cannot_be_inserted(self):
+        self.number()
+        self.add(ApproachStart(after_seq=1))  # it would leave an approach running
         with self.assertRaisesRegex(ValueError, "cannot be inserted"):
             arrange(self.events)
 

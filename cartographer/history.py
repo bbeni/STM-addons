@@ -33,6 +33,15 @@ updated." An `edit` names its target and the changed fields; the old values
 stay in the file. "the approach event carries the on sample flag [...] the flag
 can be removed for certain approach events [...] only locally": approach_start
 may set on_sample for this approach alone.
+
+Version 5 (prompt, 2026-12-21): "remove the 'as the history says there' option
+it is confusing. now this needs a migration that goes through old files history
+and selects the appropriate flag, and the migration needs also remove the events
+that say when left sample. we just want to use the flag on approach stopped."
+Whether an approach found the sample is on its approach_stop, nowhere else.
+"there should also be a add event feature to manually modify timeline": moves,
+approaches and their steps can be inserted too. Older files are converted by
+migration.py when they are opened.
 """
 
 import json
@@ -42,11 +51,11 @@ from datetime import datetime
 from pathlib import Path
 
 FORMAT_NAME = "cartographer-history"
-FORMAT_VERSION = 4
-# Each version only adds to the one before: 1 lacks delete and after_seq, 2 lacks
-# labels, 3 lacks edit and the on_sample of approach_start. Older files are
-# therefore upgraded by changing their header alone.
-READABLE_VERSIONS = (1, 2, 3, 4)
+FORMAT_VERSION = 5
+# Versions 1 to 4 each only added to the one before (1 lacks delete and
+# after_seq, 2 labels, 3 edit and the on_sample of approach_start). Version 5
+# moves on_sample onto approach_stop; migration.py converts older files.
+READABLE_VERSIONS = (1, 2, 3, 4, 5)
 
 DIRECTIONS = ("x+", "x-", "y+", "y-", "z+", "z-")
 NSTEPS_MAX = 2**16 - 1  # Nanonis takes the steps of one Motor_StartMove as uint16
@@ -122,17 +131,20 @@ class MoveStop(Event):
 
 @dataclass
 class ApproachStart(Event):
-    """The auto approach was switched on. on_sample None: the approach is on
-    the sample if the history says so there; True or False: for this approach
-    alone, whatever the rest says (set by an edit)."""
+    """The auto approach was switched on."""
 
     type = "approach_start"
-    on_sample: bool | None = None
 
 
 @dataclass
 class ApproachStop(Event):
+    """The approach is over, and whether it found the sample (or the sample
+    plate). It ends the running approach; without one (added by hand), it is an
+    approach made at the current position. The current position, and the next
+    ones until another approach, count as on (or off) the sample."""
+
     type = "approach_stop"
+    on_sample: bool
 
 
 @dataclass
@@ -168,15 +180,6 @@ class Crash(Event):
     move_seq: int
     radius_nm: float
     note: str = ""
-
-
-@dataclass
-class OnSample(Event):
-    """The current position, and all following ones, are on (or off) the sample.
-    The edge was crossed somewhere during the last move; the replay assumes halfway."""
-
-    type = "on_sample"
-    on_sample: bool
 
 
 @dataclass
@@ -245,13 +248,14 @@ class Delete(Event):
 
 EVENT_TYPES = {cls.type: cls for cls in (
     Sample, SessionStart, Move, MoveStop, ApproachStart, ApproachStop,
-    ApproachSteps, Annotate, Crash, OnSample, Labels, Edit, Delete,
+    ApproachSteps, Annotate, Crash, Labels, Edit, Delete,
 )}
 
-# Remarks can be deleted or added at an earlier point. What the motors did
-# (moves, stops, approaches) cannot: it happened, at the time it was recorded.
-DELETABLE = (Annotate, Crash, OnSample, ApproachSteps)
-INSERTABLE = (Annotate, Crash, OnSample)
+# Remarks can be deleted. What the motors did cannot, as recorded; but events
+# added by hand (they have after_seq) can be deleted again, whatever they are.
+DELETABLE = (Annotate, Crash, ApproachSteps)
+# Intent (2026-12-21): "add event feature to manually modify timeline".
+INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps)
 # Every event of the timeline can be edited, but not when or where it happened.
 FIXED_FIELDS = ("seq", "time", "after_seq")
 
@@ -300,8 +304,11 @@ def read_header(path):
 
 
 def read_history(path):
-    """Return the list of events stored in a history file."""
-    _, lines = read_header(path)
+    """Return the list of events stored in a history file of the current version."""
+    header, lines = read_header(path)
+    if header["version"] != FORMAT_VERSION:
+        raise HistoryError(f"{path}: made with format version {header['version']}; "
+                           "opening it in cartographer upgrades it")
     events = []
     for line_number, line in enumerate(lines[1:], start=2):
         if not line.strip():
@@ -310,32 +317,21 @@ def read_history(path):
             event = event_from_dict(json.loads(line))
         except (json.JSONDecodeError, TypeError, ValueError) as error:
             raise HistoryError(f"{path}:{line_number}: {error}") from error
-        if event.seq != len(events):
-            raise HistoryError(f"{path}:{line_number}: expected seq {len(events)}, found {event.seq}")
+        # an upgrade may have taken events out, so seqs can skip numbers
+        if events and event.seq <= events[-1].seq:
+            raise HistoryError(f"{path}:{line_number}: seq {event.seq} after {events[-1].seq}")
         events.append(event)
     return events
 
 
-def upgrade(path):
-    """Bring an older history file to FORMAT_VERSION, in place. Only the header
-    changes (see READABLE_VERSIONS); it notes each upgrade. Returns the version
-    the file had."""
-    header, lines = read_header(path)
-    version = header["version"]
-    if version == FORMAT_VERSION:
-        return version
-    read_history(path)  # never touch a file that does not read cleanly
-    header["version"] = FORMAT_VERSION
-    header.setdefault("upgrades", []).append({"from": version, "to": FORMAT_VERSION, "time": now()})
-    text = "\n".join([json.dumps(header, ensure_ascii=False)] + lines[1:]) + "\n"
-    # a whole new file, swapped in at once: a crash leaves the old or the new one
+def write_whole(path, header, lines):
+    """Replace a history file at once: a crash leaves the old or the new one."""
     temporary = path.with_name(path.name + ".upgrading")
     with temporary.open("w", encoding="utf-8") as file:
-        file.write(text)
+        file.write("\n".join([json.dumps(header, ensure_ascii=False)] + lines) + "\n")
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)
-    return version
 
 
 class HistoryFile:
@@ -345,18 +341,26 @@ class HistoryFile:
     def __init__(self, path):
         self.path = Path(path)
         if self.path.exists():
+            from migration import upgrade  # it needs the replay, which needs this module
             upgrade(self.path)
             self.events = read_history(self.path)
+            # never reuse the seq of an event an upgrade took out: the header names them
+            header, _ = read_header(self.path)
+            taken = [event.seq for event in self.events]
+            taken += [seq for note in header.get("upgrades", []) for seq in note.get("removed", [])]
+            self.next_seq = max(taken, default=-1) + 1
         else:
             self.events = []
+            self.next_seq = 0
             header = {"format": FORMAT_NAME, "version": FORMAT_VERSION, "created": now()}
             self.path.write_text(json.dumps(header) + "\n", encoding="utf-8")
 
     def append(self, event):
-        event.seq = len(self.events)
+        event.seq = self.next_seq
         with self.path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(event_to_dict(event), ensure_ascii=False) + "\n")
             file.flush()
             os.fsync(file.fileno())  # the event is on disk before we carry on
         self.events.append(event)
+        self.next_seq += 1
         return event

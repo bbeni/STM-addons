@@ -25,6 +25,9 @@ color, a name and an optional emoji are customized in a panel and recorded in
 the history, old ones can be hidden; annotations as circles or squares,
 switched on the fly; a finished approach is a black dot; a small 3D view left
 of the timeline shows the tip above the plane of the explored sample.
+Format version 5: whether the sample was found is said when an approach stops,
+and can be changed for the last approach with one button; events can be added
+to the timeline by hand.
 """
 
 import html
@@ -49,7 +52,7 @@ from backend import NanonisError
 from config import ANNOTATION_SHAPES, UI_STATE_PATH, load_ui_state, save_ui_state
 from history import (
     DELETABLE, DIRECTIONS, FIXED_FIELDS, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop,
-    Crash, Delete, Edit, Label, Labels, Move, MoveStop, OnSample, Sample, SessionStart,
+    Crash, Delete, Edit, Label, Labels, Move, MoveStop, Sample, SessionStart,
 )
 from shapes import arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
 from timeline import (
@@ -66,7 +69,8 @@ from then on.</li>
 <li>Stop with the <b>STOP</b> button of this window.</li>
 <li>When an approach finishes, enter how many z steps it took (not asked with <b>ignore z</b>
 ticked: then the steps count as unknown).</li>
-<li>Press <b>Left the sample</b> / <b>Back on the sample</b> right after the move that crossed the edge.</li>
+<li>When an approach finishes, say whether it found the sample or the sample plate. To correct
+the last one, press <b>Mark last approach OFF the sample</b> (or ON).</li>
 <li>Annotate what you find (clean, dirty, ...) and how far around it applies.
 <b>Labels…</b> adds your own labels or hides old ones.</li>
 <li>If the tip crashed during the last x/y move, press <b>Crash on last x/y move</b>.</li>
@@ -74,7 +78,8 @@ ticked: then the steps count as unknown).</li>
 Setting amplitude and frequency in Nanonis is fine: they are read before each move.<br><br>
 <b>Corrections:</b> select an event in the timeline and press <b>Edit…</b> to correct
 it (e.g. a wrong step count, or an approach that was on the sample plate), or
-<b>Delete</b> to remove a wrong remark.
+<b>Delete</b> to remove a wrong remark. <b>Add…</b> puts in what cartographer did not
+see, e.g. an approach or a move made in Nanonis.
 To add a forgotten remark, select the point in the timeline (arrow keys) and annotate:
 it is inserted there. Moves always happen now."""
 
@@ -127,10 +132,9 @@ def describe(event, label=None):
         case MoveStop():
             return f"stopped after {event.nsteps_done} steps"
         case ApproachStart():
-            alone = {None: "", True: "  (on the sample)", False: "  (off the sample)"}[event.on_sample]
-            return f"approach started{alone}"
+            return "approach started"
         case ApproachStop():
-            return "● approach stopped"
+            return f"● approach stopped, {'on' if event.on_sample else 'OFF'} the sample"
         case ApproachSteps():
             steps = "unknown number of" if event.nsteps is None else event.nsteps
             return f"approach took {steps} steps ({event.direction})"
@@ -139,8 +143,6 @@ def describe(event, label=None):
             return f"{tags or 'note'}, r={event.radius_nm:g} nm  {first_line(event.note)}"
         case Crash():
             return f"crash along #{event.move_seq}, r={event.radius_nm:g} nm  {first_line(event.note)}"
-        case OnSample():
-            return "back on the sample" if event.on_sample else "left the sample"
         case Labels():
             hidden = [label_text(x) for x in event.labels if x.hidden]
             shown = ", ".join(label_text(x) for x in event.labels if not x.hidden)
@@ -407,8 +409,7 @@ class MapView(pg.PlotWidget):
             if approach.z_nm is None:
                 return f"approach #{approach.seq} {where}: height unknown"
             assumed = " (assumed: steps unknown)" if approach.z_assumed else ""
-            alone = " (set for this approach)" if approach.on_sample_fixed else ""
-            return (f"approach #{approach.seq} {where}{alone}: surface at z = {approach.z_nm:.0f} nm{assumed}"
+            return (f"approach #{approach.seq} {where}: surface at z = {approach.z_nm:.0f} nm{assumed}"
                     "\nclick to select it in the timeline, then Edit… to change it")
 
         done = [a for a in approaches if a.done]
@@ -418,7 +419,7 @@ class MapView(pg.PlotWidget):
                 symbol="o", size=13, pen=pg.mkPen("w", width=1.5), brush=pg.mkBrush(self.colors["approach_done"]),
                 hoverable=True, tip=describe_approach,
             )
-            points.sigClicked.connect(lambda _, clicked, __: self.on_approach_clicked(clicked[0].data().seq))
+            points.sigClicked.connect(lambda _, clicked, __: self.on_approach_clicked(clicked[0].data().stop_seq))
             self.add("approaches", points)
         self.extent += [(a.x_nm, a.y_nm, 0) for a in done]
         running = [a for a in approaches if not a.done]
@@ -558,9 +559,10 @@ class SampleDialog(QDialog):
 
 
 class ApproachStepsDialog(QDialog):
-    """Asked when an approach finished: how many z steps did it take?"""
+    """Asked when an approach finished: how many z steps did it take, and did
+    it find the sample?"""
 
-    def __init__(self, parent, direction):
+    def __init__(self, parent, direction, on_sample):
         super().__init__(parent, windowTitle="Approach finished")
         self.nsteps = None
         layout = QVBoxLayout(self)
@@ -569,6 +571,8 @@ class ApproachStepsDialog(QDialog):
         layout.addWidget(self.spin)
         layout.addWidget(QLabel("<small>Don't know: the surface is assumed as high as at the "
                                 "nearest earlier approach.</small>", wordWrap=True))
+        self.on_sample_box = QCheckBox("It found the sample (not the sample plate)", checked=on_sample)
+        layout.addWidget(self.on_sample_box)
         buttons = QDialogButtonBox()
         buttons.addButton("Save", QDialogButtonBox.AcceptRole)
         buttons.addButton("Don't know", QDialogButtonBox.RejectRole)
@@ -587,9 +591,77 @@ class ApproachStepsDialog(QDialog):
 FIELD_TEXTS = {
     "direction": "direction", "nsteps": "steps", "amplitude_V": "amplitude", "frequency_Hz": "frequency",
     "nsteps_done": "steps done", "radius_nm": "radius", "note": "note", "tags": "labels",
-    "move_seq": "x/y move", "on_sample": "on the sample", "step_nm": "nm per step", "simulated": "simulated",
+    "move_seq": "x/y move", "on_sample": "approach found", "step_nm": "nm per step", "simulated": "simulated",
 }
-APPROACH_ON_SAMPLE = {"as the history says there": None, "on the sample": True, "off the sample": False}
+def field_editor(event, name, value, labels, xy_moves):
+    """A widget for one field of an event, and a function that reads the value
+    back. labels and xy_moves: those of the point the event is at."""
+    if name == "direction":
+        box = QComboBox()
+        box.addItems(DIRECTIONS)
+        box.setCurrentText(value)
+        return box, box.currentText
+    if name == "nsteps" and isinstance(event, ApproachSteps):
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 0, 0)
+        spin = QSpinBox(minimum=0, maximum=10**7, value=value or 0, suffix=" steps")
+        unknown = QCheckBox("don't know", checked=value is None)
+        unknown.toggled.connect(lambda on: spin.setEnabled(not on))
+        spin.setEnabled(value is not None)
+        line.addWidget(spin)
+        line.addWidget(unknown)
+        return row, lambda: None if unknown.isChecked() else spin.value()
+    if name in ("nsteps", "nsteps_done"):
+        spin = QSpinBox(minimum=0, maximum=NSTEPS_MAX, value=value, suffix=" steps")
+        return spin, spin.value
+    if name in ("amplitude_V", "frequency_Hz", "radius_nm"):
+        unit = name.rsplit("_", 1)[1]
+        spin = QDoubleSpinBox(minimum=0, maximum=1e7, decimals=3, value=value, suffix=f" {unit}")
+        return spin, spin.value
+    if name == "note":
+        edit = QPlainTextEdit(value)
+        edit.setFixedHeight(80)
+        return edit, lambda: edit.toPlainText().strip()
+    if name == "tags":
+        # the labels of that point, and those it already has even if hidden since
+        offered = [label for label in labels if not label.hidden or label.id in value]
+        offered += [Label(tag, tag) for tag in value if tag not in {label.id for label in labels}]
+        row = QWidget()
+        grid = QGridLayout(row)
+        grid.setContentsMargins(0, 0, 0, 0)
+        boxes = {}
+        for k, label in enumerate(offered):
+            boxes[label.id] = QCheckBox(label_text(label), checked=label.id in value)
+            boxes[label.id].setStyleSheet(f"color:{label.color}")
+            grid.addWidget(boxes[label.id], k // 3, k % 3)
+        return row, lambda: [tag for tag, box in boxes.items() if box.isChecked()]
+    if name == "move_seq":
+        box = QComboBox()
+        for seq in xy_moves:
+            box.addItem(f"#{seq}", seq)
+        box.setCurrentIndex(max(box.findData(value), 0))
+        return box, box.currentData
+    if name == "on_sample":
+        box = QComboBox()
+        box.addItem("the sample", True)
+        box.addItem("the sample plate (off the sample)", False)
+        box.setCurrentIndex(0 if value else 1)
+        return box, box.currentData
+    if name == "step_nm":
+        row = QWidget()
+        grid = QGridLayout(row)
+        grid.setContentsMargins(0, 0, 0, 0)
+        spins = {}
+        for k, direction in enumerate(DIRECTIONS):
+            spins[direction] = QDoubleSpinBox(minimum=0.001, maximum=1e6, decimals=3,
+                                              value=value[direction], prefix=f"{direction}: ", suffix=" nm")
+            grid.addWidget(spins[direction], k // 2, k % 2)
+        return row, lambda: {direction: spin.value() for direction, spin in spins.items()}
+    if name == "simulated":
+        box = QCheckBox(checked=value)
+        return box, box.isChecked
+    raise ValueError(f"no editor for {name}")
 
 
 class EditDialog(QDialog):
@@ -597,7 +669,7 @@ class EditDialog(QDialog):
 
     Intent (2026-12-21): "if a certain event is selected in timeline we can
     press edit: and all parameters can be updated." When and where it happened
-    stay; for an approach, on_sample is for this approach alone."""
+    stay."""
 
     def __init__(self, parent, event, labels, xy_moves):
         super().__init__(parent, windowTitle=f"Edit #{event.seq}")
@@ -607,85 +679,13 @@ class EditDialog(QDialog):
         layout.addWidget(QLabel(f"<b>#{event.seq}</b> {timestamp(event)}: {describe(event)}"))
         form = QFormLayout()
         for name in (f.name for f in fields(event) if f.name not in FIXED_FIELDS):
-            widget, self.readers[name] = self.editor(name, getattr(event, name), labels, xy_moves)
+            widget, self.readers[name] = field_editor(event, name, getattr(event, name), labels, xy_moves)
             form.addRow(FIELD_TEXTS.get(name, name), widget)
         layout.addLayout(form)
         layout.addWidget(QLabel("<small>The change is recorded in the history; the old values stay in "
                                 "the file.</small>", wordWrap=True))
         layout.addWidget(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
                                           accepted=self.accept, rejected=self.reject))
-
-    def editor(self, name, value, labels, xy_moves):
-        """A widget for one field, and a function that reads the value back."""
-        event = self.event
-        if name == "direction":
-            box = QComboBox()
-            box.addItems(DIRECTIONS)
-            box.setCurrentText(value)
-            return box, box.currentText
-        if name == "nsteps" and isinstance(event, ApproachSteps):
-            row = QWidget()
-            line = QHBoxLayout(row)
-            line.setContentsMargins(0, 0, 0, 0)
-            spin = QSpinBox(minimum=0, maximum=10**7, value=value or 0, suffix=" steps")
-            unknown = QCheckBox("don't know", checked=value is None)
-            unknown.toggled.connect(lambda on: spin.setEnabled(not on))
-            spin.setEnabled(value is not None)
-            line.addWidget(spin)
-            line.addWidget(unknown)
-            return row, lambda: None if unknown.isChecked() else spin.value()
-        if name in ("nsteps", "nsteps_done"):
-            spin = QSpinBox(minimum=0, maximum=NSTEPS_MAX, value=value, suffix=" steps")
-            return spin, spin.value
-        if name in ("amplitude_V", "frequency_Hz", "radius_nm"):
-            unit = name.rsplit("_", 1)[1]
-            spin = QDoubleSpinBox(minimum=0, maximum=1e7, decimals=3, value=value, suffix=f" {unit}")
-            return spin, spin.value
-        if name == "note":
-            edit = QPlainTextEdit(value)
-            edit.setFixedHeight(80)
-            return edit, lambda: edit.toPlainText().strip()
-        if name == "tags":
-            # the labels of that point, and those it already has even if hidden since
-            offered = [label for label in labels if not label.hidden or label.id in value]
-            offered += [Label(tag, tag) for tag in value if tag not in {label.id for label in labels}]
-            row = QWidget()
-            grid = QGridLayout(row)
-            grid.setContentsMargins(0, 0, 0, 0)
-            boxes = {}
-            for k, label in enumerate(offered):
-                boxes[label.id] = QCheckBox(label_text(label), checked=label.id in value)
-                boxes[label.id].setStyleSheet(f"color:{label.color}")
-                grid.addWidget(boxes[label.id], k // 3, k % 3)
-            return row, lambda: [tag for tag, box in boxes.items() if box.isChecked()]
-        if name == "move_seq":
-            box = QComboBox()
-            for seq in xy_moves:
-                box.addItem(f"#{seq}", seq)
-            box.setCurrentIndex(max(box.findData(value), 0))
-            return box, box.currentData
-        if name == "on_sample":
-            box = QComboBox()
-            choices = APPROACH_ON_SAMPLE if isinstance(event, ApproachStart) else {"on the sample": True,
-                                                                                  "off the sample": False}
-            for text, choice in choices.items():
-                box.addItem(text, choice)
-            box.setCurrentIndex(list(choices.values()).index(value))
-            return box, box.currentData
-        if name == "step_nm":
-            row = QWidget()
-            grid = QGridLayout(row)
-            grid.setContentsMargins(0, 0, 0, 0)
-            spins = {}
-            for k, direction in enumerate(DIRECTIONS):
-                spins[direction] = QDoubleSpinBox(minimum=0.001, maximum=1e6, decimals=3,
-                                                  value=value[direction], prefix=f"{direction}: ", suffix=" nm")
-                grid.addWidget(spins[direction], k // 2, k % 2)
-            return row, lambda: {direction: spin.value() for direction, spin in spins.items()}
-        if name == "simulated":
-            box = QCheckBox(checked=value)
-            return box, box.isChecked
-        raise ValueError(f"no editor for {name}")
 
     def changes(self):
         """The fields whose value was changed."""
@@ -701,6 +701,64 @@ class EditDialog(QDialog):
             if not same:
                 changed[name] = new
         return changed
+
+
+# What can be added by hand, the first one being the default.
+ADDABLE = {"approach stopped": ApproachStop, "approach steps": ApproachSteps, "move": Move,
+           "annotation": Annotate, "crash": Crash}
+
+
+class AddEventDialog(QDialog):
+    """Intent (2026-12-21): "add event feature to manually modify timeline.
+    then default dropdown in the popup: 'after selected', 'approach stopped'.
+    depending on what event is selected there is a lower part of the popup that
+    changes dynamically based on the variables this event needs."
+
+    places: {"after selected": (after_seq, timeline index), ...}, the possible
+    ones. prepare(kind, index): a draft event of that kind with values that fit
+    there, and the labels and x/y moves of that point."""
+
+    def __init__(self, parent, places, prepare):
+        super().__init__(parent, windowTitle="Add an event")
+        self.places, self.prepare = places, prepare
+        layout = QVBoxLayout(self)
+        top = QFormLayout()
+        self.place_box = QComboBox()
+        self.place_box.addItems(places)
+        self.kind_box = QComboBox()
+        self.kind_box.addItems(ADDABLE)
+        top.addRow("where", self.place_box)
+        top.addRow("event", self.kind_box)
+        layout.addLayout(top)
+        self.fields_box = QGroupBox()
+        self.fields_form = QFormLayout(self.fields_box)
+        layout.addWidget(self.fields_box)
+        layout.addWidget(QLabel("<small>For what cartographer did not see, e.g. an approach or a move made "
+                                "in Nanonis. It is marked as added later; Delete takes it out again.</small>",
+                                wordWrap=True))
+        layout.addWidget(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
+                                          accepted=self.accept, rejected=self.reject))
+        self.place_box.currentTextChanged.connect(self.show_fields)
+        self.kind_box.currentTextChanged.connect(self.show_fields)
+        self.show_fields()
+
+    def show_fields(self):
+        """The lower part: the fields of the chosen event, filled to fit the place."""
+        while self.fields_form.rowCount():
+            self.fields_form.removeRow(0)
+        _, index = self.places[self.place_box.currentText()]
+        self.draft, labels, xy_moves = self.prepare(ADDABLE[self.kind_box.currentText()], index)
+        self.fields_box.setTitle(self.kind_box.currentText())
+        self.readers = {}
+        for name in (f.name for f in fields(self.draft) if f.name not in FIXED_FIELDS):
+            widget, self.readers[name] = field_editor(self.draft, name, getattr(self.draft, name), labels, xy_moves)
+            self.fields_form.addRow(FIELD_TEXTS.get(name, name), widget)
+        self.adjustSize()
+
+    def new_event(self):
+        after_seq, _ = self.places[self.place_box.currentText()]
+        values = {name: read() for name, read in self.readers.items()}
+        return type(self.draft)(**values, after_seq=after_seq)
 
 
 class LabelsDialog(QDialog):
@@ -902,6 +960,7 @@ class MainWindow(QMainWindow):
         font.setPointSizeF(self.font().pointSizeF() + 1)
         self.position_label.setFont(font)
         self.on_sample_label = QLabel()
+        self.on_sample_label.setToolTip("As the last approach found")
         self.height_label = QLabel()
         self.height_label.setToolTip("Tip height above the plane fitted through the approaches on the "
                                      "sample (see the 3D view). Coarse steps are not precise: an estimate.")
@@ -955,7 +1014,8 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(self.annotate_group)
         self.annotate_hint = QLabel(wordWrap=True)
         layout.addWidget(self.annotate_hint)
-        self.on_sample_button = QPushButton(clicked=self.toggle_on_sample)
+        self.on_sample_button = QPushButton(clicked=self.toggle_last_approach)
+        self.on_sample_button.setToolTip("The last approach found the sample plate after all, or the sample")
         layout.addWidget(self.on_sample_button)
         self.tags_grid = QGridLayout()  # filled by show_tag_boxes
         layout.addLayout(self.tags_grid)
@@ -989,12 +1049,16 @@ class MainWindow(QMainWindow):
         # long texts are cut, rather than pushing the 3D view aside
         self.viewing_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.viewing_label, stretch=1)
+        add_button = QPushButton("Add…", clicked=self.add_event)
+        add_button.setToolTip("Put an event into the timeline by hand, e.g. an approach made in Nanonis")
+        row.addWidget(add_button)
         self.edit_button = QPushButton("Edit…", clicked=self.edit_selected)
         self.edit_button.setToolTip("Correct the parameters of the selected event")
         row.addWidget(self.edit_button)
         self.delete_button = QPushButton("Delete", clicked=self.delete_selected)
         row.addWidget(self.delete_button)
-        self.go_back_button = QPushButton("Walk back here…", clicked=self.walk_back)
+        self.go_back_button = QPushButton("Walk back…", clicked=self.walk_back)
+        self.go_back_button.setToolTip("Move the tip back to the point selected in the timeline")
         row.addWidget(self.go_back_button)
         layout.addLayout(row)
         layout.addWidget(self.events_tree)
@@ -1069,8 +1133,11 @@ class MainWindow(QMainWindow):
             self.annotate_group.setTitle("Annotate the current position")
             self.annotate_hint.setText("")
         self.annotate_hint.setVisible(self.viewing_past())
-        self.on_sample_button.setText("Last move left the sample" if viewed.on_sample
-                                      else "Last move reached the sample")
+        done = [approach for approach in viewed.approaches if approach.done]
+        self.on_sample_button.setEnabled(bool(done))
+        self.on_sample_button.setText(
+            "No approach yet" if not done else
+            f"Mark last approach {'OFF' if done[-1].on_sample else 'ON'} the sample")
         self.crash_button.setEnabled(bool(viewed.move_lines))
         self.show_tag_boxes(viewed.labels)
 
@@ -1080,7 +1147,7 @@ class MainWindow(QMainWindow):
         self.approach_button.setEnabled(self.move is None)
         self.approach_button.setText("Stop approach" if live.approaching else "Start approach")
         self.go_back_button.setEnabled(self.viewing_past() and not busy)
-        self.delete_button.setEnabled(isinstance(self.selected_event(), DELETABLE))
+        self.delete_button.setEnabled(self.deletable(self.selected_event()))
         self.edit_button.setEnabled(self.selected_event() is not None)
 
         self.events_tree.blockSignals(True)
@@ -1109,7 +1176,7 @@ class MainWindow(QMainWindow):
                 later += "   (edited)" if event.seq in edited else ""
                 row = QTreeWidgetItem([f"#{event.seq:<4} {timestamp(event)}   {describe(event, label)}{later}"])
                 row.setData(0, TIMELINE_INDEX, index + 1)
-                if not isinstance(event, DELETABLE):
+                if not self.deletable(event):
                     row.setToolTip(0, "what the motors did cannot be deleted")
                 rows.append(row)
             if len(group) == 1:
@@ -1214,9 +1281,13 @@ class MainWindow(QMainWindow):
         event = self.selected_event()
         if event is None:
             return
-        if isinstance(event, ApproachStop):  # the approach is edited where it started
-            index = max(i for i in range(index) if isinstance(self.events[i], ApproachStart)) + 1
-            event = self.events[index - 1]
+        if isinstance(event, ApproachStart):  # an approach is edited where it stopped
+            stop = next((i for i in range(index, len(self.events))
+                         if isinstance(self.events[i], (ApproachStop, ApproachStart))), None)
+            if stop is None or not isinstance(self.events[stop], ApproachStop):
+                QMessageBox.information(self, "Edit", "This approach has not stopped yet.")
+                return
+            index, event = stop + 1, self.events[stop]
         before = replay(self.events[:index - 1])  # the state the event happened in
         if isinstance(event, Sample):
             dialog = SampleDialog(self, event.name, event.description, title=f"Edit #{event.seq}")
@@ -1235,15 +1306,57 @@ class MainWindow(QMainWindow):
         if accepted and changes and self.record(Edit(target_seq=event.seq, changes=changes)) is not None:
             self.view(index)
 
+    @staticmethod
+    def deletable(event):
+        """Remarks, and anything added by hand."""
+        return isinstance(event, DELETABLE) or (event is not None and event.after_seq is not None)
+
+    def add_event(self):
+        """Intent (2026-12-21): "add event feature to manually modify timeline"."""
+        index = self.timeline.index
+        places = {}
+        if index >= 1:
+            places["after selected"] = (self.events[index - 1].seq, index)
+        if index >= 2:
+            places["before selected"] = (self.events[index - 2].seq, index - 1)
+        places["at the end"] = (self.events[-1].seq, len(self.events))
+        dialog = AddEventDialog(self, places, self.prepare_event)
+        if dialog.exec() == QDialog.Accepted:
+            try:
+                event = dialog.new_event()
+            except (TypeError, ValueError) as error:
+                QMessageBox.warning(self, "cartographer", f"Not added: {error}")
+                return
+            self.record(event)
+
+    def prepare_event(self, kind, index):
+        """A draft event to add at timeline index, with values that fit there."""
+        state = replay(self.events[:index])
+        moves = [event for event in self.events[:index] if isinstance(event, Move)]
+        if kind is ApproachStop:
+            draft = ApproachStop(on_sample=state.on_sample)
+        elif kind is ApproachSteps:
+            draft = ApproachSteps(direction=self.config["approach"]["direction"], nsteps=None)
+        elif kind is Move:
+            last = moves[-1] if moves else Move(direction="x+", nsteps=0, amplitude_V=0.0, frequency_Hz=0.0)
+            draft = Move(direction=last.direction, nsteps=self.nsteps_spin.value(),
+                         amplitude_V=last.amplitude_V, frequency_Hz=last.frequency_Hz)
+        elif kind is Annotate:
+            draft = Annotate(tags=[], radius_nm=self.radius_spin.value())
+        else:
+            draft = Crash(move_seq=max(state.move_lines, default=-1), radius_nm=self.radius_spin.value())
+        return draft, state.labels, sorted(state.move_lines)
+
     def delete_selected(self):
         """Intent (2026-10-06): "make it that history elements can be deleted
         (if wrongly annotated for example)". The file keeps the deleted line."""
         event = self.selected_event()
         if event is None:
             return
-        if not isinstance(event, DELETABLE):
-            QMessageBox.information(self, "Delete", "Only remarks can be deleted (annotations, crashes, "
-                                    "on/off the sample, approach steps).\nWhat the motors did stays.")
+        if not self.deletable(event):
+            QMessageBox.information(self, "Delete", "Only remarks (annotations, crashes, approach steps) and "
+                                    "events added by hand can be deleted.\nWhat the motors did stays: "
+                                    "use Edit… to correct it.")
             return
         answer = QMessageBox.question(self, "Delete", f"Delete #{event.seq}: {describe(event)}?")
         if answer != QMessageBox.Yes:
@@ -1344,22 +1457,34 @@ class MainWindow(QMainWindow):
         save_ui_state(self.ui_state, self.ui_state_path)
 
     def approach_finished(self):
-        self.record(ApproachStop())
         direction = self.config["approach"]["direction"]
-        nsteps = None if self.ignore_z_box.isChecked() else self.ask_approach_steps(direction)
+        # made now, so it has the time the approach ended; by default as the approach before
+        stop = ApproachStop(on_sample=self.live_state().on_sample)
+        nsteps = None
+        if not self.ignore_z_box.isChecked():
+            nsteps, stop.on_sample = self.ask_approach(direction, stop.on_sample)
+        self.record(stop)
         self.record(ApproachSteps(direction=direction, nsteps=nsteps))
 
-    def ask_approach_steps(self, direction):
-        """Number of steps, or None for "don't know" (also when the popup is closed)."""
-        dialog = ApproachStepsDialog(self, direction)
+    def ask_approach(self, direction, on_sample):
+        """(number of steps or None for "don't know", found the sample); closing
+        the popup counts as "don't know"."""
+        dialog = ApproachStepsDialog(self, direction, on_sample)
         dialog.exec()
-        return dialog.nsteps
+        return dialog.nsteps, dialog.on_sample_box.isChecked()
 
     # --- annotations ---------------------------------------------------------
     # Made while looking back, they are inserted at the point being viewed.
 
-    def toggle_on_sample(self):
-        self.record(OnSample(on_sample=not self.timeline.state.on_sample), here=True)
+    def toggle_last_approach(self):
+        """The last approach (before the point looked at) found the sample plate
+        after all, or the sample: its approach_stop is edited."""
+        done = [approach for approach in self.timeline.state.approaches if approach.done]
+        if not done:
+            return
+        index = self.timeline.index
+        if self.record(Edit(target_seq=done[-1].stop_seq, changes={"on_sample": not done[-1].on_sample})):
+            self.view(index)
 
     def annotate(self):
         tags = [tag for tag, checkbox in self.tag_boxes.items() if checkbox.isChecked()]

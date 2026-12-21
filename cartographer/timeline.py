@@ -13,8 +13,8 @@ arranged timeline. Nothing else is stored, so the history file is the single
 source of truth.
 Follow-up (2026-12-21): labels are part of the state, so looking back shows the
 labels of then; the surface is fitted as a plane through the approaches. Edits
-change their target in place; an approach can be on or off the sample by
-itself, without changing anything else.
+change their target in place. Version 5: each finished approach says whether it
+found the sample; the path follows the last approach (halfway at an edge).
 """
 
 from dataclasses import dataclass, field, fields, replace
@@ -23,7 +23,7 @@ import numpy as np
 
 from history import (
     DELETABLE, INSERTABLE, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    FIXED_FIELDS, Delete, Edit, Label, Labels, Move, MoveStop, NSTEPS_MAX, OnSample, Sample, SessionStart, default_labels,
+    FIXED_FIELDS, Delete, Edit, Label, Labels, Move, MoveStop, NSTEPS_MAX, Sample, SessionStart, default_labels,
 )
 
 # direction -> (axis, sign)
@@ -50,9 +50,9 @@ class Approach:
     seq: int
     x_nm: float
     y_nm: float
-    on_sample: bool
-    on_sample_fixed: bool = False  # set for this approach alone: later on/off events leave it
+    on_sample: bool  # while it runs: as the approach before it
     done: bool = False  # the approach has stopped
+    stop_seq: int = None  # its approach_stop, which says whether it found the sample
     z_nm: float = None  # None until the steps are known or assumed
     z_assumed: bool = False  # steps were unknown: z taken from the closest approach
 
@@ -119,7 +119,7 @@ def arrange(events):
     for event in events:
         if isinstance(event, Delete):
             index = position(event.target_seq, event)
-            if not isinstance(timeline[index], DELETABLE):
+            if not isinstance(timeline[index], DELETABLE) and timeline[index].after_seq is None:
                 raise ValueError(f"seq {event.seq}: a {timeline[index].type} cannot be deleted")
             del timeline[index]
         elif isinstance(event, Edit):
@@ -183,14 +183,18 @@ def apply(state, event):
 
         case ApproachStart():
             state.approaching = True
-            fixed = event.on_sample is not None
-            state.approaches.append(Approach(event.seq, state.x_nm, state.y_nm,
-                                             event.on_sample if fixed else state.on_sample, fixed))
+            state.approaches.append(Approach(event.seq, state.x_nm, state.y_nm, state.on_sample))
 
         case ApproachStop():
             state.approaching = False
-            if state.approaches:
-                state.approaches[-1].done = True
+            if not state.approaches or state.approaches[-1].done:  # added by hand: an approach made here
+                state.approaches.append(Approach(event.seq, state.x_nm, state.y_nm, event.on_sample))
+            approach = state.approaches[-1]
+            approach.done, approach.on_sample, approach.stop_seq = True, event.on_sample, event.seq
+            # it tells whether this is the sample: here and from now on, until the next approach
+            state.on_sample = event.on_sample
+            if state.visits:
+                state.visits[-1].on_sample = event.on_sample
 
         case ApproachSteps():
             require_session(state, event)
@@ -219,16 +223,6 @@ def apply(state, event):
 
         case Labels():
             state.labels = [replace(label) for label in event.labels]
-
-        case OnSample():
-            state.on_sample = event.on_sample
-            if state.visits:
-                visit = state.visits[-1]  # where we are now
-                visit.on_sample = event.on_sample
-                # approaches made here usually tell whether it is the sample: they count too
-                for approach in state.approaches:
-                    if approach.seq > visit.seq and not approach.on_sample_fixed:
-                        approach.on_sample = event.on_sample
 
         case _:
             raise ValueError(f"cannot replay event {event!r}")
