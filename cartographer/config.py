@@ -12,14 +12,19 @@ config file take their default.
 Follow-up (2026-12-21): "the default radius of annotation should be 500 nm";
 "when approach finished mark that with a black dot"; circle or square
 annotations. The colors of labels moved into the history.
+Follow-up: "make ignore z remembered between sessions". Choices made in the
+window are kept in ui_state.json next to the config: the program writes it, the
+user does not need to.
 """
 
+import json
 import tomllib
 from pathlib import Path
 
 from history import DIRECTIONS
 
 CONFIG_PATH = Path(__file__).parent / "config.toml"
+UI_STATE_PATH = Path(__file__).parent / "ui_state.json"
 ANNOTATION_SHAPES = ("circle", "square")
 
 DEFAULT_CONFIG = """\
@@ -101,3 +106,20 @@ def merged(defaults, config):
             value = merged(defaults[key], value)
         result[key] = value
     return result
+
+
+def load_ui_state(path=UI_STATE_PATH):
+    """Choices made in the window last time, e.g. {"ignore_z": true}; {} if none."""
+    try:
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # not there yet, or damaged: start afresh
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_ui_state(state, path=UI_STATE_PATH):
+    """Keep the choices for the next session. Failing to is no reason to stop."""
+    try:
+        Path(path).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    except OSError as error:
+        print(f"could not remember the window choices in {path}: {error}")

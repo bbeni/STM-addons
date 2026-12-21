@@ -287,4 +287,5 @@ __marimo__/
 
 # cartographer: per-STM config and recorded histories
 cartographer/config.toml
+cartographer/ui_state.json
 *.jsonl

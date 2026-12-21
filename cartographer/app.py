@@ -46,7 +46,7 @@ from PyQt5.QtWidgets import (
 )
 
 from backend import NanonisError
-from config import ANNOTATION_SHAPES
+from config import ANNOTATION_SHAPES, UI_STATE_PATH, load_ui_state, save_ui_state
 from history import (
     DELETABLE, DIRECTIONS, FIXED_FIELDS, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop,
     Crash, Delete, Edit, Label, Labels, Move, MoveStop, OnSample, Sample, SessionStart,
@@ -781,10 +781,12 @@ class LabelsDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, history, config, backend):
+    def __init__(self, history, config, backend, ui_state_path=UI_STATE_PATH):
         super().__init__()
         self.history = history
         self.config = config
+        self.ui_state_path = ui_state_path
+        self.ui_state = load_ui_state(ui_state_path)
         self.backend = backend
         self.move = None  # (Move event, start time) while a move runs
         self.queue = []  # moves still to do on the way back
@@ -906,10 +908,11 @@ class MainWindow(QMainWindow):
         # Intent (2026-12-21): "ignore-z: a tickable flag next to 'ON the sample': it
         # will never ask how many steps it took. it will just be like the Don't
         # know answer from the popup and we can chill."
-        self.ignore_z_box = QCheckBox("ignore z")
+        self.ignore_z_box = QCheckBox("ignore z", checked=self.ui_state.get("ignore_z", False))
         self.ignore_z_box.setToolTip("Don't ask how many steps an approach took: it is recorded as "
                                      "\"don't know\",\nand the surface is assumed as high as at the "
-                                     "nearest earlier approach.")
+                                     "nearest earlier approach.\nRemembered for the next start.")
+        self.ignore_z_box.toggled.connect(lambda on: self.remember(ignore_z=on))
         sample_row = QHBoxLayout()
         sample_row.addWidget(self.on_sample_label)
         sample_row.addStretch()
@@ -1334,6 +1337,11 @@ class MainWindow(QMainWindow):
         if not running:
             self.approach_timer.stop()
             self.approach_finished()
+
+    def remember(self, **choices):
+        """Intent (2026-12-21): "make ignore z remembered between sessions"."""
+        self.ui_state.update(choices)
+        save_ui_state(self.ui_state, self.ui_state_path)
 
     def approach_finished(self):
         self.record(ApproachStop())

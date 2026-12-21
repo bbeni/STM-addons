@@ -621,6 +621,23 @@ class ConfigTest(TempDirTest):
             load_config(config_path)
 
 
+class UiStateTest(TempDirTest):
+    """Intent (2026-12-21): "make ignore z remembered between sessions"."""
+
+    def test_remembered_between_sessions(self):
+        from config import load_ui_state, save_ui_state
+        path = Path(self.tmp.name) / "ui_state.json"
+        self.assertEqual(load_ui_state(path), {})
+        save_ui_state({"ignore_z": True}, path)
+        self.assertEqual(load_ui_state(path), {"ignore_z": True})
+
+    def test_damaged_file_starts_afresh(self):
+        from config import load_ui_state
+        path = Path(self.tmp.name) / "ui_state.json"
+        path.write_text("{ignore_z: yes")
+        self.assertEqual(load_ui_state(path), {})
+
+
 class StartFolderTest(TempDirTest):
     def test_newest_dated_folder(self):
         from main import start_folder
