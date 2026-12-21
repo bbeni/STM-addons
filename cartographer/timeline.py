@@ -12,16 +12,18 @@ The state after event i is defined as the replay of events 0..i of the
 arranged timeline. Nothing else is stored, so the history file is the single
 source of truth.
 Follow-up (2026-12-21): labels are part of the state, so looking back shows the
-labels of then; the surface is fitted as a plane through the approaches.
+labels of then; the surface is fitted as a plane through the approaches. Edits
+change their target in place; an approach can be on or off the sample by
+itself, without changing anything else.
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 
 from history import (
     DELETABLE, INSERTABLE, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    Delete, Label, Labels, Move, MoveStop, NSTEPS_MAX, OnSample, Sample, SessionStart, default_labels,
+    FIXED_FIELDS, Delete, Edit, Label, Labels, Move, MoveStop, NSTEPS_MAX, OnSample, Sample, SessionStart, default_labels,
 )
 
 # direction -> (axis, sign)
@@ -49,6 +51,7 @@ class Approach:
     x_nm: float
     y_nm: float
     on_sample: bool
+    on_sample_fixed: bool = False  # set for this approach alone: later on/off events leave it
     done: bool = False  # the approach has stopped
     z_nm: float = None  # None until the steps are known or assumed
     z_assumed: bool = False  # steps were unknown: z taken from the closest approach
@@ -103,7 +106,8 @@ class State:
 def arrange(events):
     """The timeline as shown and replayed, from the events in file order:
     an event with after_seq moves right behind that event, a delete removes
-    its target, and the delete itself is left out."""
+    its target, an edit changes it in place; deletes and edits themselves are
+    left out."""
     timeline = []
 
     def position(seq, event):
@@ -118,6 +122,14 @@ def arrange(events):
             if not isinstance(timeline[index], DELETABLE):
                 raise ValueError(f"seq {event.seq}: a {timeline[index].type} cannot be deleted")
             del timeline[index]
+        elif isinstance(event, Edit):
+            index = position(event.target_seq, event)
+            target = timeline[index]
+            allowed = {f.name for f in fields(target)} - set(FIXED_FIELDS)
+            if not set(event.changes) <= allowed:
+                raise ValueError(f"seq {event.seq}: a {target.type} has no field "
+                                 f"{sorted(set(event.changes) - allowed)} to edit")
+            timeline[index] = replace(target, **event.changes)  # checks the new values, like a new event
         elif event.after_seq is not None:
             if not isinstance(event, INSERTABLE):
                 raise ValueError(f"seq {event.seq}: a {event.type} cannot be inserted earlier")
@@ -171,7 +183,9 @@ def apply(state, event):
 
         case ApproachStart():
             state.approaching = True
-            state.approaches.append(Approach(event.seq, state.x_nm, state.y_nm, state.on_sample))
+            fixed = event.on_sample is not None
+            state.approaches.append(Approach(event.seq, state.x_nm, state.y_nm,
+                                             event.on_sample if fixed else state.on_sample, fixed))
 
         case ApproachStop():
             state.approaching = False
@@ -213,7 +227,7 @@ def apply(state, event):
                 visit.on_sample = event.on_sample
                 # approaches made here usually tell whether it is the sample: they count too
                 for approach in state.approaches:
-                    if approach.seq > visit.seq:
+                    if approach.seq > visit.seq and not approach.on_sample_fixed:
                         approach.on_sample = event.on_sample
 
         case _:

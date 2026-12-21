@@ -26,6 +26,13 @@ sample. [...] we can hide old labels, meaning they still exist but don't show up
 in the UI. make sure to automatically migrate older versions of jsonl files
 seamlessly and keep a file version of course." A `labels` event holds the whole
 set of labels from then on; annotations name labels by their id.
+
+Version 4 (prompt, 2026-12-21): "add an edit timeline event [...] if a certain
+event is selected in the timeline we can press edit: and all parameters can be
+updated." An `edit` names its target and the changed fields; the old values
+stay in the file. "the approach event carries the on sample flag [...] the flag
+can be removed for certain approach events [...] only locally": approach_start
+may set on_sample for this approach alone.
 """
 
 import json
@@ -35,10 +42,11 @@ from datetime import datetime
 from pathlib import Path
 
 FORMAT_NAME = "cartographer-history"
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 # Each version only adds to the one before: 1 lacks delete and after_seq, 2 lacks
-# labels. Older files are therefore upgraded by changing their header alone.
-READABLE_VERSIONS = (1, 2, 3)
+# labels, 3 lacks edit and the on_sample of approach_start. Older files are
+# therefore upgraded by changing their header alone.
+READABLE_VERSIONS = (1, 2, 3, 4)
 
 DIRECTIONS = ("x+", "x-", "y+", "y-", "z+", "z-")
 NSTEPS_MAX = 2**16 - 1  # Nanonis takes the steps of one Motor_StartMove as uint16
@@ -114,7 +122,12 @@ class MoveStop(Event):
 
 @dataclass
 class ApproachStart(Event):
+    """The auto approach was switched on. on_sample None: the approach is on
+    the sample if the history says so there; True or False: for this approach
+    alone, whatever the rest says (set by an edit)."""
+
     type = "approach_start"
+    on_sample: bool | None = None
 
 
 @dataclass
@@ -211,6 +224,17 @@ class Labels(Event):
 
 
 @dataclass
+class Edit(Event):
+    """Changes fields of event target_seq, e.g. a wrongly estimated stop or a
+    calibration found to be off: changes maps field names to new values. The
+    old values stay in the file."""
+
+    type = "edit"
+    target_seq: int
+    changes: dict
+
+
+@dataclass
 class Delete(Event):
     """Removes event target_seq from the timeline, e.g. a wrong annotation.
     The deleted line stays in the file."""
@@ -221,13 +245,15 @@ class Delete(Event):
 
 EVENT_TYPES = {cls.type: cls for cls in (
     Sample, SessionStart, Move, MoveStop, ApproachStart, ApproachStop,
-    ApproachSteps, Annotate, Crash, OnSample, Labels, Delete,
+    ApproachSteps, Annotate, Crash, OnSample, Labels, Edit, Delete,
 )}
 
 # Remarks can be deleted or added at an earlier point. What the motors did
 # (moves, stops, approaches) cannot: it happened, at the time it was recorded.
 DELETABLE = (Annotate, Crash, OnSample, ApproachSteps)
 INSERTABLE = (Annotate, Crash, OnSample)
+# Every event of the timeline can be edited, but not when or where it happened.
+FIXED_FIELDS = ("seq", "time", "after_seq")
 
 
 def event_to_dict(event):

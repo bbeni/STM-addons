@@ -96,8 +96,16 @@ def convex_hull(points):
     return half(points) + half(points[::-1])
 
 
-def blob(points_nm, radius_nm):
-    """Everything closer than radius_nm to the convex hull of the points."""
+def blob(points_nm, radius_nm, square=False):
+    """Everything closer than radius_nm to the convex hull of the points. With
+    square, the hull grown by a square of half-width radius_nm: a polygon.
+
+    Intent (2026-12-21): "sample outline like polygon when square is [chosen]".
+    """
+    if square:
+        corners = [(x_nm + dx, y_nm + dy) for x_nm, y_nm in points_nm
+                   for dx in (-radius_nm, radius_nm) for dy in (-radius_nm, radius_nm)]
+        return polygon_path(convex_hull(corners))
     hull = convex_hull(points_nm)
     shape = QPainterPath()
     for x_nm, y_nm in hull:

@@ -18,6 +18,8 @@ quaternion like way. let there be three rings around the xyz crosshair that can
 be grabbed to rotate only around one axis." The view is a free rotation (a
 matrix, kept orthonormal: no angle limits, no gimbal lock) about an anchor
 point that stays put on screen. Double-click goes back to the start view.
+Follow-up: "shift grab will do rotation as now with the pivot point. when
+dragged without shift it should move without rotation."
 """
 
 import math
@@ -127,13 +129,13 @@ class View3D(QWidget):
         self.px_per_nm = 1.0
         self.z_stretch = 1.0
         self.auto_fit = True  # fit after every change, until the user turns or zooms
-        self.drag = None  # ("turn",) or ("ring", axis, index of the ring point grabbed)
+        self.drag = None  # ("move",), ("turn",) or ("ring", axis, index of the ring point grabbed)
         self.last_px = None  # mouse position during a drag
         self.hover_ring = None
         self.setMouseTracking(True)  # to light up a ring under the mouse
         self.setMinimumSize(160, 140)
         self.setToolTip("3D view, from the front right above.\n"
-                        "Drag: turn about the point grabbed on the sample plane.\n"
+                        "Drag: move. Shift + drag: turn about the point grabbed on the sample plane.\n"
                         "Drag a ring at the bottom left: turn about that axis only.\n"
                         "Wheel: zoom. Double-click: start view.\n"
                         "Black dots: approaches, with a line to the fitted plane.\n"
@@ -399,6 +401,8 @@ class View3D(QWidget):
         grabbed = self.ring_at(event.pos())
         if grabbed:
             self.drag = ("ring", *grabbed)
+        elif not event.modifiers() & Qt.ShiftModifier:
+            self.drag = ("move",)
         else:
             # turn about the point of the plane under the mouse: anchor the camera
             # there, which leaves the picture as it is
@@ -423,6 +427,10 @@ class View3D(QWidget):
         if not delta.any():
             return
         self.auto_fit = False
+        if self.drag[0] == "move":
+            self.anchor_px = self.anchor_px + delta
+            self.update()
+            return
         if self.drag[0] == "turn":
             # like a ball under the mouse: about the screen axis across the drag;
             # dragging over the whole view turns half a turn

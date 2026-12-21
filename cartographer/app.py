@@ -30,7 +30,7 @@ of the timeline shows the tip above the plane of the explored sample.
 import html
 import math
 import time
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pyqtgraph as pg
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
@@ -39,7 +39,7 @@ from PyQt5.QtGui import (
     QPen,
 )
 from PyQt5.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QGraphicsItem,
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGraphicsItem,
     QGraphicsPathItem, QGraphicsSimpleTextItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QShortcut,
     QSizePolicy, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -48,8 +48,8 @@ from PyQt5.QtWidgets import (
 from backend import NanonisError
 from config import ANNOTATION_SHAPES
 from history import (
-    DELETABLE, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash, Delete,
-    Label, Labels, Move, MoveStop, OnSample, Sample, SessionStart,
+    DELETABLE, DIRECTIONS, FIXED_FIELDS, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop,
+    Crash, Delete, Edit, Label, Labels, Move, MoveStop, OnSample, Sample, SessionStart,
 )
 from shapes import arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
 from timeline import (
@@ -71,7 +71,9 @@ from then on.</li>
 <li>If the tip crashed during the last x/y move, press <b>Crash on last x/y move</b>.</li>
 </ol>
 Setting amplitude and frequency in Nanonis is fine: they are read before each move.<br><br>
-<b>Corrections:</b> select a wrong remark in the timeline and press <b>Delete</b>.
+<b>Corrections:</b> select an event in the timeline and press <b>Edit…</b> to correct
+it (e.g. a wrong step count, or an approach that was on the sample plate), or
+<b>Delete</b> to remove a wrong remark.
 To add a forgotten remark, select the point in the timeline (arrow keys) and annotate:
 it is inserted there. Moves always happen now."""
 
@@ -87,6 +89,10 @@ LAYERS = ("sample", "annotations", "crashes", "path", "approaches", "plan", "lab
 TIP_Z = len(LAYERS)
 
 MIN_VIEW_nm = 2000  # fitting never zooms in closer than this
+# Intent (2026-12-21): "when scrolling out to certain distance also start shrinking
+# all annotation texts otherwise it looks bad". Down to LABEL_MIN_SCALE.
+LABEL_SHRINK_nm_per_px = 25
+LABEL_MIN_SCALE = 0.4
 ZOOM_LIMITS_nm = (1, 1e9)  # smallest and largest visible width, far from float trouble
 
 # A move is assumed finished after nsteps / frequency, plus this margin.
@@ -120,7 +126,8 @@ def describe(event, label=None):
         case MoveStop():
             return f"stopped after {event.nsteps_done} steps"
         case ApproachStart():
-            return "approach started"
+            alone = {None: "", True: "  (on the sample)", False: "  (off the sample)"}[event.on_sample]
+            return f"approach started{alone}"
         case ApproachStop():
             return "● approach stopped"
         case ApproachSteps():
@@ -239,6 +246,9 @@ class MapView(pg.PlotWidget):
                       minYRange=ZOOM_LIMITS_nm[0], maxYRange=ZOOM_LIMITS_nm[1])
         box.sigRangeChangedManually.connect(self.stop_fitting)
         box.sigRangeChanged.connect(self.update_scale_bar)
+        box.sigRangeChanged.connect(self.update_label_size)
+        self.shrinking_labels = []  # (TextItem, its full-size font)
+        self.label_scale = 1.0
         self.auto_fit = True  # fit after every change, until the user zooms or pans
         self.extent = []  # (x_nm, y_nm, radius_nm) that fitting keeps in view
         self.layer_items = {layer: [] for layer in LAYERS}
@@ -279,6 +289,19 @@ class MapView(pg.PlotWidget):
     def update_scale_bar(self, *_):
         self.scale_bar.set_scale(self.getViewBox().viewPixelSize()[0])
 
+    def update_label_size(self, *_, force=False):
+        nm_per_px = self.getViewBox().viewPixelSize()[0]
+        if not (nm_per_px > 0 and math.isfinite(nm_per_px)):
+            return
+        scale = min(max(LABEL_SHRINK_nm_per_px / nm_per_px, LABEL_MIN_SCALE), 1.0)
+        if abs(scale - self.label_scale) < 0.02 and not force:
+            return
+        self.label_scale = scale
+        for label, font in self.shrinking_labels:
+            small = QFont(font)
+            small.setPointSizeF(font.pointSizeF() * scale)
+            label.setFont(small)
+
     def set_layer_visible(self, layer, visible):
         self.layer_visible[layer] = visible
         for item in self.layer_items[layer]:
@@ -310,26 +333,27 @@ class MapView(pg.PlotWidget):
         self.layer_items = {layer: [] for layer in LAYERS}
         self.extent = [(state.x_nm, state.y_nm, 0)]
         self.glyph_slots = {}  # glyphs already placed next to a point
-        labels = []  # (x_nm, y_nm, text, color), placed together at the end
+        labels = []  # (x_nm, y_nm, text, color, shrinks when zoomed out), placed together at the end
 
         self.draw_clouds(state.approaches)
         for mark in state.marks:
             self.draw_mark(mark)
             names = ", ".join(self.label(tag).name for tag in mark.tags)
-            labels.append((mark.x_nm, mark.y_nm, names or first_line(mark.note), self.mark_color(mark.tags)))
+            labels.append((mark.x_nm, mark.y_nm, names or first_line(mark.note), self.mark_color(mark.tags), True))
         for crash in state.crashes:
-            labels.append((*self.draw_crash(crash), "crash", self.colors["crash"]))
+            labels.append((*self.draw_crash(crash), "crash", self.colors["crash"], True))
         self.draw_path(state.visits)
         self.draw_approaches(state.approaches)
         if now is not None:
-            labels.append(self.draw_plan(state, now, plan))
+            labels.append((*self.draw_plan(state, now, plan), False))
             self.draw_tip(now, translucent(self.colors["tip"], 110))
-            labels.append((now.x_nm, now.y_nm, "now", translucent(self.colors["tip"], 160)))
+            labels.append((now.x_nm, now.y_nm, "now", translucent(self.colors["tip"], 160), False))
         self.draw_tip(state, QColor(self.colors["tip"]))
-        labels.append((state.x_nm, state.y_nm, "tip" if now is None else "then", self.colors["tip"]))
+        labels.append((state.x_nm, state.y_nm, "tip" if now is None else "then", self.colors["tip"], False))
         self.draw_labels(labels)
         if self.auto_fit:
             self.fit_view()
+        self.update_label_size(force=True)
 
     def mark_color(self, tags):
         return self.label(tags[0]).color if tags else self.colors["other"]
@@ -341,16 +365,15 @@ class MapView(pg.PlotWidget):
         # Intent: "display the sample underneath, by generating a faint blue cloud
         # that updates its shape with every approach that is ON SAMPLE. if off
         # sample a faint light greyish tint: we are on the sample plate."
-        # The cloud covers the hull of the approaches; nested copies fade it out.
+        # Later (2026-12-21): one shade each, not three; a polygon with squares.
         for on_sample, color in ((False, self.colors["plate_cloud"]), (True, self.colors["sample_cloud"])):
             points_nm = [(a.x_nm, a.y_nm) for a in approaches if a.done and a.on_sample == on_sample]
             if not points_nm:
                 continue
-            for fraction in (1.0, 0.7, 0.4):
-                cloud = QGraphicsPathItem(blob(points_nm, fraction * self.cloud_radius_nm))
-                cloud.setPen(QPen(Qt.NoPen))
-                cloud.setBrush(QBrush(translucent(color, 22)))
-                self.add("sample", cloud)
+            cloud = QGraphicsPathItem(blob(points_nm, self.cloud_radius_nm, square=self.annotation_shape == "square"))
+            cloud.setPen(QPen(Qt.NoPen))
+            cloud.setBrush(QBrush(translucent(color, 45)))
+            self.add("sample", cloud)
 
     def draw_path(self, visits):
         # dashed: between the points the tip flew over the sample, nothing was seen
@@ -383,7 +406,9 @@ class MapView(pg.PlotWidget):
             if approach.z_nm is None:
                 return f"approach #{approach.seq} {where}: height unknown"
             assumed = " (assumed: steps unknown)" if approach.z_assumed else ""
-            return f"approach #{approach.seq} {where}: surface at z = {approach.z_nm:.0f} nm{assumed}"
+            alone = " (set for this approach)" if approach.on_sample_fixed else ""
+            return (f"approach #{approach.seq} {where}{alone}: surface at z = {approach.z_nm:.0f} nm{assumed}"
+                    "\nclick to select it in the timeline, then Edit… to change it")
 
         done = [a for a in approaches if a.done]
         if done:
@@ -447,7 +472,7 @@ class MapView(pg.PlotWidget):
         line.lineTo(*crash.end_nm)
         stroker = QPainterPathStroker()
         stroker.setWidth(2 * crash.radius_nm)
-        stroker.setCapStyle(Qt.RoundCap)
+        stroker.setCapStyle(Qt.SquareCap if self.annotation_shape == "square" else Qt.RoundCap)
         band = QGraphicsPathItem(stroker.createStroke(line))
         band.setPen(QPen(Qt.NoPen))
         band.setBrush(QBrush(translucent(self.colors["crash"], 60)))
@@ -486,13 +511,14 @@ class MapView(pg.PlotWidget):
     def draw_labels(self, labels):
         # Labels at the same point are spread evenly around it, starting below.
         at_point = {}
-        for x_nm, y_nm, text, color in labels:
+        for x_nm, y_nm, text, color, shrinks in labels:
             if text:
-                at_point.setdefault((round(x_nm), round(y_nm)), []).append((x_nm, y_nm, text, color))
+                at_point.setdefault((round(x_nm), round(y_nm)), []).append((x_nm, y_nm, text, color, shrinks))
         font = self.font()
         font.setBold(True)
+        self.shrinking_labels = []
         for group in at_point.values():
-            for k, (x_nm, y_nm, text, color) in enumerate(group):
+            for k, (x_nm, y_nm, text, color, shrinks) in enumerate(group):
                 angle = -math.pi / 2 + 2 * math.pi * k / len(group)
                 # the anchor is in units of the label's own size; 0.5 is centred on the point
                 anchor = (0.5 - 0.7 * math.cos(angle), 0.5 + 1.3 * math.sin(angle))
@@ -500,6 +526,8 @@ class MapView(pg.PlotWidget):
                 label.setFont(font)
                 label.setPos(x_nm, y_nm)
                 self.add("labels", label)
+                if shrinks:
+                    self.shrinking_labels.append((label, font))
 
 
 class SampleDialog(QDialog):
@@ -552,6 +580,126 @@ class ApproachStepsDialog(QDialog):
     def accept(self):
         self.nsteps = self.spin.value()
         super().accept()
+
+
+# What the edit dialog calls the fields, and the unit shown with them.
+FIELD_TEXTS = {
+    "direction": "direction", "nsteps": "steps", "amplitude_V": "amplitude", "frequency_Hz": "frequency",
+    "nsteps_done": "steps done", "radius_nm": "radius", "note": "note", "tags": "labels",
+    "move_seq": "x/y move", "on_sample": "on the sample", "step_nm": "nm per step", "simulated": "simulated",
+}
+APPROACH_ON_SAMPLE = {"as the history says there": None, "on the sample": True, "off the sample": False}
+
+
+class EditDialog(QDialog):
+    """All parameters of one event of the timeline.
+
+    Intent (2026-12-21): "if a certain event is selected in timeline we can
+    press edit: and all parameters can be updated." When and where it happened
+    stay; for an approach, on_sample is for this approach alone."""
+
+    def __init__(self, parent, event, labels, xy_moves):
+        super().__init__(parent, windowTitle=f"Edit #{event.seq}")
+        self.event = event
+        self.readers = {}  # field name -> function giving the value in the dialog
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"<b>#{event.seq}</b> {timestamp(event)}: {describe(event)}"))
+        form = QFormLayout()
+        for name in (f.name for f in fields(event) if f.name not in FIXED_FIELDS):
+            widget, self.readers[name] = self.editor(name, getattr(event, name), labels, xy_moves)
+            form.addRow(FIELD_TEXTS.get(name, name), widget)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("<small>The change is recorded in the history; the old values stay in "
+                                "the file.</small>", wordWrap=True))
+        layout.addWidget(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
+                                          accepted=self.accept, rejected=self.reject))
+
+    def editor(self, name, value, labels, xy_moves):
+        """A widget for one field, and a function that reads the value back."""
+        event = self.event
+        if name == "direction":
+            box = QComboBox()
+            box.addItems(DIRECTIONS)
+            box.setCurrentText(value)
+            return box, box.currentText
+        if name == "nsteps" and isinstance(event, ApproachSteps):
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            spin = QSpinBox(minimum=0, maximum=10**7, value=value or 0, suffix=" steps")
+            unknown = QCheckBox("don't know", checked=value is None)
+            unknown.toggled.connect(lambda on: spin.setEnabled(not on))
+            spin.setEnabled(value is not None)
+            line.addWidget(spin)
+            line.addWidget(unknown)
+            return row, lambda: None if unknown.isChecked() else spin.value()
+        if name in ("nsteps", "nsteps_done"):
+            spin = QSpinBox(minimum=0, maximum=NSTEPS_MAX, value=value, suffix=" steps")
+            return spin, spin.value
+        if name in ("amplitude_V", "frequency_Hz", "radius_nm"):
+            unit = name.rsplit("_", 1)[1]
+            spin = QDoubleSpinBox(minimum=0, maximum=1e7, decimals=3, value=value, suffix=f" {unit}")
+            return spin, spin.value
+        if name == "note":
+            edit = QPlainTextEdit(value)
+            edit.setFixedHeight(80)
+            return edit, lambda: edit.toPlainText().strip()
+        if name == "tags":
+            # the labels of that point, and those it already has even if hidden since
+            offered = [label for label in labels if not label.hidden or label.id in value]
+            offered += [Label(tag, tag) for tag in value if tag not in {label.id for label in labels}]
+            row = QWidget()
+            grid = QGridLayout(row)
+            grid.setContentsMargins(0, 0, 0, 0)
+            boxes = {}
+            for k, label in enumerate(offered):
+                boxes[label.id] = QCheckBox(label_text(label), checked=label.id in value)
+                boxes[label.id].setStyleSheet(f"color:{label.color}")
+                grid.addWidget(boxes[label.id], k // 3, k % 3)
+            return row, lambda: [tag for tag, box in boxes.items() if box.isChecked()]
+        if name == "move_seq":
+            box = QComboBox()
+            for seq in xy_moves:
+                box.addItem(f"#{seq}", seq)
+            box.setCurrentIndex(max(box.findData(value), 0))
+            return box, box.currentData
+        if name == "on_sample":
+            box = QComboBox()
+            choices = APPROACH_ON_SAMPLE if isinstance(event, ApproachStart) else {"on the sample": True,
+                                                                                  "off the sample": False}
+            for text, choice in choices.items():
+                box.addItem(text, choice)
+            box.setCurrentIndex(list(choices.values()).index(value))
+            return box, box.currentData
+        if name == "step_nm":
+            row = QWidget()
+            grid = QGridLayout(row)
+            grid.setContentsMargins(0, 0, 0, 0)
+            spins = {}
+            for k, direction in enumerate(DIRECTIONS):
+                spins[direction] = QDoubleSpinBox(minimum=0.001, maximum=1e6, decimals=3,
+                                                  value=value[direction], prefix=f"{direction}: ", suffix=" nm")
+                grid.addWidget(spins[direction], k // 2, k % 2)
+            return row, lambda: {direction: spin.value() for direction, spin in spins.items()}
+        if name == "simulated":
+            box = QCheckBox(checked=value)
+            return box, box.isChecked
+        raise ValueError(f"no editor for {name}")
+
+    def changes(self):
+        """The fields whose value was changed."""
+        changed = {}
+        for name, read in self.readers.items():
+            old, new = getattr(self.event, name), read()
+            if isinstance(old, float) and isinstance(new, float):
+                same = math.isclose(old, new, abs_tol=1e-3)
+            elif isinstance(old, dict):
+                same = all(math.isclose(old[key], new[key], abs_tol=1e-3) for key in old)
+            else:
+                same = old == new
+            if not same:
+                changed[name] = new
+        return changed
 
 
 class LabelsDialog(QDialog):
@@ -654,6 +802,8 @@ class MainWindow(QMainWindow):
         self.events_tree.currentItemChanged.connect(
             lambda item, _: self.view(item.data(0, TIMELINE_INDEX)) if item is not None else None)
         self.events_tree.itemCollapsed.connect(self.bundle_closed)
+        self.events_tree.itemDoubleClicked.connect(  # on a bundle it opens or closes, as usual
+            lambda item, _: self.edit_selected() if item.childCount() == 0 else None)
         self.event_items = []  # the row of each event of the timeline
         for keys in (QKeySequence.Delete, QKeySequence(Qt.Key_Backspace)):
             QShortcut(keys, self.events_tree, activated=self.delete_selected, context=Qt.WidgetShortcut)
@@ -814,7 +964,7 @@ class MainWindow(QMainWindow):
         return self.annotate_group
 
     def timeline_box(self):
-        box = QGroupBox("Timeline  (arrow keys step; Delete removes a remark)")
+        box = QGroupBox("Timeline  (arrow keys step; double-click edits)")
         layout = QVBoxLayout(box)
         row = QHBoxLayout()
         row.addWidget(QPushButton("◀", clicked=lambda: self.step(-1)))
@@ -824,6 +974,9 @@ class MainWindow(QMainWindow):
         # long texts are cut, rather than pushing the 3D view aside
         self.viewing_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.viewing_label, stretch=1)
+        self.edit_button = QPushButton("Edit…", clicked=self.edit_selected)
+        self.edit_button.setToolTip("Correct the parameters of the selected event")
+        row.addWidget(self.edit_button)
         self.delete_button = QPushButton("Delete", clicked=self.delete_selected)
         row.addWidget(self.delete_button)
         self.go_back_button = QPushButton("Walk back here…", clicked=self.walk_back)
@@ -913,6 +1066,7 @@ class MainWindow(QMainWindow):
         self.approach_button.setText("Stop approach" if live.approaching else "Start approach")
         self.go_back_button.setEnabled(self.viewing_past() and not busy)
         self.delete_button.setEnabled(isinstance(self.selected_event(), DELETABLE))
+        self.edit_button.setEnabled(self.selected_event() is not None)
 
         self.events_tree.blockSignals(True)
         item = self.item_for(self.timeline.index)
@@ -928,6 +1082,7 @@ class MainWindow(QMainWindow):
         open_bundles = {tree.topLevelItem(i).data(0, BUNDLE_KEY) for i in range(tree.topLevelItemCount())
                         if tree.topLevelItem(i).isExpanded()}
         label = label_lookup(self.live_state())
+        edited = {event.target_seq for event in self.history.events if isinstance(event, Edit)}
         tree.blockSignals(True)
         tree.clear()
         self.event_items = []
@@ -936,6 +1091,7 @@ class MainWindow(QMainWindow):
             for index in group:
                 event = self.events[index]
                 later = "   (added later)" if event.after_seq is not None else ""
+                later += "   (edited)" if event.seq in edited else ""
                 row = QTreeWidgetItem([f"#{event.seq:<4} {timestamp(event)}   {describe(event, label)}{later}"])
                 row.setData(0, TIMELINE_INDEX, index + 1)
                 if not isinstance(event, DELETABLE):
@@ -1035,6 +1191,34 @@ class MainWindow(QMainWindow):
             return FAILED
 
     # --- corrections ---------------------------------------------------------
+
+    def edit_selected(self):
+        """Intent (2026-12-21): select an event in the timeline, press edit, and
+        update all its parameters. Recorded as an edit; the view stays there."""
+        index = self.timeline.index
+        event = self.selected_event()
+        if event is None:
+            return
+        if isinstance(event, ApproachStop):  # the approach is edited where it started
+            index = max(i for i in range(index) if isinstance(self.events[i], ApproachStart)) + 1
+            event = self.events[index - 1]
+        before = replay(self.events[:index - 1])  # the state the event happened in
+        if isinstance(event, Sample):
+            dialog = SampleDialog(self, event.name, event.description, title=f"Edit #{event.seq}")
+            accepted = dialog.exec() == QDialog.Accepted
+            sample = dialog.sample()
+            changes = {name: getattr(sample, name) for name in ("name", "description")
+                       if getattr(sample, name) != getattr(event, name)}
+        elif isinstance(event, Labels):
+            dialog = LabelsDialog(self, event.labels)
+            accepted = dialog.exec() == QDialog.Accepted
+            changes = {"labels": dialog.labels} if dialog.labels != event.labels else {}
+        else:
+            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines))
+            accepted = dialog.exec() == QDialog.Accepted
+            changes = dialog.changes()
+        if accepted and changes and self.record(Edit(target_seq=event.seq, changes=changes)) is not None:
+            self.view(index)
 
     def delete_selected(self):
         """Intent (2026-10-06): "make it that history elements can be deleted
