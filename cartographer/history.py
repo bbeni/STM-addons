@@ -42,6 +42,11 @@ Whether an approach found the sample is on its approach_stop, nowhere else.
 "there should also be a add event feature to manually modify timeline": moves,
 approaches and their steps can be inserted too. Older files are converted by
 migration.py when they are opened.
+
+Version 6 (prompt, 2026-12-22): "adding background pictures that can be
+positioned, stretched, rotated (around their center). adding foreground
+pictures [...] when you press add there will be an event image". The picture
+itself is in the event (base64), so the file alone still holds everything.
 """
 
 import json
@@ -51,11 +56,13 @@ from datetime import datetime
 from pathlib import Path
 
 FORMAT_NAME = "cartographer-history"
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 # Versions 1 to 4 each only added to the one before (1 lacks delete and
 # after_seq, 2 labels, 3 edit and the on_sample of approach_start). Version 5
 # moves on_sample onto approach_stop; migration.py converts older files.
-READABLE_VERSIONS = (1, 2, 3, 4, 5)
+# Version 6 only adds image.
+READABLE_VERSIONS = (1, 2, 3, 4, 5, 6)
+IMAGE_LAYERS = ("foreground", "background")
 
 DIRECTIONS = ("x+", "x-", "y+", "y-", "z+", "z-")
 NSTEPS_MAX = 2**16 - 1  # Nanonis takes the steps of one Motor_StartMove as uint16
@@ -227,6 +234,33 @@ class Labels(Event):
 
 
 @dataclass
+class Image(Event):
+    """A picture on the map, e.g. an STM scan (foreground) or a photo of the
+    sample (background): centred at x_nm, y_nm, width_nm by height_nm, turned
+    by rotation_deg counterclockwise about its centre. image holds the file's
+    bytes in base64, image_format says which (png or jpeg)."""
+
+    type = "image"
+    name: str
+    image: str
+    image_format: str
+    layer: str
+    x_nm: float
+    y_nm: float
+    width_nm: float
+    height_nm: float
+    rotation_deg: float = 0.0
+
+    def __post_init__(self):
+        if self.layer not in IMAGE_LAYERS:
+            raise ValueError(f"layer must be one of {IMAGE_LAYERS}, got {self.layer!r}")
+        if not self.image:
+            raise ValueError("an image event needs an image")
+        if self.width_nm <= 0 or self.height_nm <= 0:
+            raise ValueError("width and height must be positive")
+
+
+@dataclass
 class Edit(Event):
     """Changes fields of event target_seq, e.g. a wrongly estimated stop or a
     calibration found to be off: changes maps field names to new values. The
@@ -248,14 +282,14 @@ class Delete(Event):
 
 EVENT_TYPES = {cls.type: cls for cls in (
     Sample, SessionStart, Move, MoveStop, ApproachStart, ApproachStop,
-    ApproachSteps, Annotate, Crash, Labels, Edit, Delete,
+    ApproachSteps, Annotate, Crash, Labels, Image, Edit, Delete,
 )}
 
 # Remarks can be deleted. What the motors did cannot, as recorded; but events
 # added by hand (they have after_seq) can be deleted again, whatever they are.
-DELETABLE = (Annotate, Crash, ApproachSteps)
+DELETABLE = (Annotate, Crash, ApproachSteps, Image)
 # Intent (2026-12-21): "add event feature to manually modify timeline".
-INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps)
+INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps, Image)
 # Every event of the timeline can be edited, but not when or where it happened.
 FIXED_FIELDS = ("seq", "time", "after_seq")
 

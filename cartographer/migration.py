@@ -15,6 +15,7 @@ they skip the numbers taken out. Before the file is replaced, the result is
 checked, and the original is kept next to it as <name>.v4-backup.
 
 Works on the JSON objects, so it does not depend on today's event classes.
+Version 6 only added image: a version 5 file is upgraded by its header alone.
 """
 
 import json
@@ -137,12 +138,13 @@ def upgrade(path):
         return None
     try:
         events = [json.loads(line) for line in lines[1:] if line.strip()]
-        migrated, removed = migrate(events)
-        flags, _ = approach_flags(arranged(events))
+        migrated, removed = migrate(events) if version < 5 else (events, set())
         state = replay(arrange([event_from_dict(event) for event in migrated]))
-        found = {approach.stop_seq: approach.on_sample for approach in state.approaches if approach.done}
-        if found != flags:
-            raise HistoryError("approaches would change whether they found the sample")
+        if version < 5:
+            flags, _ = approach_flags(arranged(events))
+            found = {approach.stop_seq: approach.on_sample for approach in state.approaches if approach.done}
+            if found != flags:
+                raise HistoryError("approaches would change whether they found the sample")
     except (HistoryError, KeyError, StopIteration, TypeError, ValueError) as error:
         raise HistoryError(f"{path}: cannot upgrade it from version {version}: {error}") from error
 

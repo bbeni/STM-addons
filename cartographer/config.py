@@ -12,6 +12,9 @@ config file take their default.
 Follow-up (2026-12-21): "the default radius of annotation should be 500 nm";
 "when approach finished mark that with a black dot"; circle or square
 annotations. The colors of labels moved into the history.
+Follow-up (2026-12-22): "make square default instead of circle, make 20 steps
+default in walker mode. make the sample region when approached be 500 nm radius
+(1 um square). [...] (the scan frame is 1 um)."
 Follow-up: "make ignore z remembered between sessions". Choices made in the
 window are kept in ui_state.json next to the config: the program writes it, the
 user does not need to.
@@ -25,7 +28,7 @@ from history import DIRECTIONS
 
 CONFIG_PATH = Path(__file__).parent / "config.toml"
 UI_STATE_PATH = Path(__file__).parent / "ui_state.json"
-ANNOTATION_SHAPES = ("circle", "square")
+ANNOTATION_SHAPES = ("square", "circle")
 
 DEFAULT_CONFIG = """\
 # cartographer configuration for this STM.
@@ -51,7 +54,7 @@ host = "localhost"
 port = 6501
 
 [defaults]
-nsteps = 100
+nsteps = 20
 radius_nm = 500.0  # effect size of annotations and crashes on the map
 
 [files]
@@ -60,8 +63,8 @@ radius_nm = 500.0  # effect size of annotations and crashes on the map
 data_root = "E:/"
 
 [map]
-cloud_radius_nm = 2000.0  # how far around an approach the sample (or plate) is shown
-annotation_shape = "circle"  # or "square"; can also be switched in the window
+cloud_radius_nm = 500.0  # how far around an approach the sample (or plate) is shown: half the 1 um scan frame
+annotation_shape = "square"  # or "circle"; can also be switched in the window
 
 # Colors: names like "gray" or hex codes like "#1f6fb4".
 [colors]

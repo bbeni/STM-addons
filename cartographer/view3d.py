@@ -87,14 +87,14 @@ def nice_step(span):
 
 def tilt_text(surface):
     if surface is None:
-        return "surface unknown: approach on the sample"
+        return "no surface yet: approach"
     if not surface.tilt_known:
-        return f"tilt: needs 3 approaches, not in a line ({surface.napproaches} so far)"
+        return f"tilt: 3 approaches needed ({surface.napproaches})"
     slope = math.hypot(surface.slope_x, surface.slope_y)
     uphill = [f"{axis}{'+' if component > 0 else '−'}"
               for axis, component in (("x", surface.slope_x), ("y", surface.slope_y))
               if abs(component) >= 0.38 * slope]  # within 22.5° of the axis
-    return f"tilt {math.degrees(math.atan(slope)):.2f}°, rising toward {' '.join(uphill)}"
+    return f"tilt {math.degrees(math.atan(slope)):.1f}°, up to {' '.join(uphill)}"
 
 
 @dataclass
@@ -121,6 +121,8 @@ class View3D(QWidget):
         super().__init__()
         self.colors = config["colors"]
         self.margin_nm = config["map"]["cloud_radius_nm"]
+        self.square = config["map"]["annotation_shape"] == "square"
+        self.shown = None  # the arguments of the last show_state, to show again
         self.scene = None
         # The camera: anchor_nm is drawn at anchor_px; turning keeps it there.
         self.rotation = start_rotation()
@@ -143,8 +145,15 @@ class View3D(QWidget):
 
     # --- what to draw --------------------------------------------------------
 
+    def set_square(self, square):
+        """The explored area as a polygon (squares around the points) or rounded."""
+        self.square = square
+        if self.shown:
+            self.show_state(*self.shown)
+
     def show_state(self, state, now=None):
         """Draw a state; looking back, `now` is the live state, its tip drawn faint."""
+        self.shown = (state, now)
         scene = Scene()
         surface = surface_fit(state.approaches)
         scene.surface_known = surface is not None
@@ -161,8 +170,8 @@ class View3D(QWidget):
         explored_nm += [(a.x_nm, a.y_nm) for a in state.approaches if a.done and a.on_sample]
         if not explored_nm:
             explored_nm = [(v.x_nm, v.y_nm) for v in state.visits] or [state.xy_nm]
-        # a margin of half the map's cloud: enough to see the plane around a single spot
-        outline = blob(explored_nm, 0.5 * self.margin_nm)
+        # the same margin as the sample on the map: half the scan frame around an approach
+        outline = blob(explored_nm, self.margin_nm, square=self.square)
         for polygon in outline.toFillPolygons():
             scene.patch.append([lift(p.x(), p.y()) for p in polygon])
 
@@ -342,7 +351,7 @@ class View3D(QWidget):
         grid = f"grid {length_text(scene.grid_step_nm)}" if scene.grid else ""
         painter.setPen(QColor("#444444"))
         painter.drawText(QRectF(8, 4, self.width() - 16, 2 * self.fontMetrics().lineSpacing() + 4),
-                         Qt.AlignLeft, f"z ×{self.z_stretch:.2g}   {grid}\n{scene.info}")
+                         Qt.AlignLeft, f"z ×{self.z_stretch:.2g}  {grid}\n{scene.info}")
 
     def gizmo_center(self):
         return np.array([GIZMO_px + 12, self.height() - GIZMO_px - 12])

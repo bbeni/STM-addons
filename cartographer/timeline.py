@@ -23,7 +23,7 @@ import numpy as np
 
 from history import (
     DELETABLE, INSERTABLE, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    FIXED_FIELDS, Delete, Edit, Label, Labels, Move, MoveStop, NSTEPS_MAX, Sample, SessionStart, default_labels,
+    FIXED_FIELDS, Delete, Edit, Image, Label, Labels, Move, MoveStop, NSTEPS_MAX, Sample, SessionStart, default_labels,
 )
 
 # direction -> (axis, sign)
@@ -97,6 +97,7 @@ class State:
     move_lines: dict = field(default_factory=dict)
     last_move: Move = None
     labels: list = field(default_factory=default_labels)
+    images: list = field(default_factory=list)  # Image events, in the order they were placed
 
     @property
     def xy_nm(self):
@@ -223,6 +224,9 @@ def apply(state, event):
 
         case Labels():
             state.labels = [replace(label) for label in event.labels]
+
+        case Image():
+            state.images.append(event)
 
         case _:
             raise ValueError(f"cannot replay event {event!r}")

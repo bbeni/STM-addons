@@ -9,7 +9,7 @@ import numpy as np
 from config import DEFAULT_CONFIG, load_config
 from history import (
     DEFAULT_LABELS, FORMAT_VERSION, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    Delete, Edit, HistoryError, HistoryFile, Label, Labels, Move, MoveStop, Sample,
+    Delete, Edit, HistoryError, HistoryFile, Image, Label, Labels, Move, MoveStop, Sample,
     SessionStart, default_labels, read_history,
 )
 from timeline import (
@@ -214,6 +214,16 @@ class UpgradeTest(TempDirTest):
         history = HistoryFile(self.path)
         self.assertEqual(history.append(move("x+", 1)).seq, 3)
         self.assertEqual([e.seq for e in read_history(self.path)], [0, 1, 3])
+
+    def test_version_5_upgrades_by_header(self):
+        self.old_file(5, '{"seq": 2, "time": "t", "type": "approach_stop", "on_sample": false}')
+        before = self.path.read_text().splitlines()
+        HistoryFile(self.path)
+        after = self.path.read_text().splitlines()
+        self.assertEqual(after[1:], before[1:])
+        self.assertEqual(json.loads(after[0])["upgrades"], [{"from": 5, "to": FORMAT_VERSION,
+                                                            "time": json.loads(after[0])["upgrades"][0]["time"]}])
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.path])
 
     def test_version_1_upgrades_and_continues(self):
         self.write(1)
@@ -483,6 +493,81 @@ class ApproachOnSampleTest(unittest.TestCase):
         self.assertEqual([v.on_sample for v in state.visits], [True, False, False])
 
 
+def picture_file(folder, name, width_px, height_px):
+    from PyQt5.QtGui import QColor, QImage
+    image = QImage(width_px, height_px, QImage.Format_RGB32)
+    image.fill(QColor("#4060a0"))
+    path = Path(folder) / name
+    image.save(str(path))
+    return path
+
+
+class ImageTest(TempDirTest):
+    """Intent (2026-12-22): pictures that can be positioned, stretched and
+    rotated, in a foreground or a background layer, kept in the history."""
+
+    def image(self, **changes):
+        from pictures import from_file
+        name, data, image_format = from_file(picture_file(self.tmp.name, "scan.png", 16, 16))
+        values = dict(name=name, image=data, image_format=image_format, layer="foreground",
+                      x_nm=100.0, y_nm=-50.0, width_nm=100.0, height_nm=100.0, rotation_deg=30.0)
+        return Image(**dict(values, **changes))
+
+    def test_round_trip(self):
+        history = HistoryFile(self.path)
+        history.append(self.image())
+        self.assertEqual(read_history(self.path), history.events)
+
+    def test_checked(self):
+        for changes in ({"layer": "middle"}, {"image": ""}, {"width_nm": 0.0}):
+            with self.assertRaises(ValueError):
+                self.image(**changes)
+
+    def test_in_the_state_and_editable(self):
+        events = [SessionStart(step_nm=STEP_NM, seq=0), self.image(seq=1)]
+        self.assertEqual(replay(events).images[0].x_nm, 100.0)
+        events.append(Edit(target_seq=1, changes={"x_nm": 300.0, "rotation_deg": -10.0}, seq=2))
+        image, = replay(arrange(events)).images
+        self.assertEqual((image.x_nm, image.rotation_deg), (300.0, -10.0))
+        events.append(Delete(target_seq=1, seq=3))
+        self.assertEqual(replay(arrange(events)).images, [])
+
+    def test_added_by_hand_in_the_past(self):
+        events = [SessionStart(step_nm=STEP_NM, seq=0), move("x+", 10), self.image(after_seq=0, seq=2)]
+        events[1].seq = 1
+        self.assertEqual([e.seq for e in arrange(events)], [0, 2, 1])
+
+    def test_pictures_kept_or_made_smaller(self):
+        from pictures import MAX_SIDE_px, from_file
+        self.assertEqual(from_file(picture_file(self.tmp.name, "a.jpg", 20, 10))[2], "jpeg")
+        name, data, image_format = from_file(picture_file(self.tmp.name, "wide.png", 3 * MAX_SIDE_px, 10))
+        self.assertEqual(image_format, "png")
+        import base64
+        from PyQt5.QtGui import QImage
+        self.assertEqual(QImage.fromData(base64.b64decode(data)).width(), MAX_SIDE_px)
+        not_a_picture = Path(self.tmp.name) / "notes.txt"
+        not_a_picture.write_text("hello")
+        with self.assertRaisesRegex(ValueError, "not a picture"):
+            from_file(not_a_picture)
+
+
+class LayerOrderTest(unittest.TestCase):
+    def test_new_layers_go_to_their_default_place(self):
+        from app import LAYERS, merged_layer_order
+        default = list(reversed(LAYERS))  # top first
+        saved = ["labels", "path", "sample"]  # an old order: images did not exist, labels moved
+        order = merged_layer_order(saved, default)
+        self.assertEqual(sorted(order), sorted(default))
+        self.assertLess(order.index("sample"), order.index("background images"))
+        self.assertEqual(order.index("sample"), order.index("foreground images") + 1)  # right above sample
+
+    def test_remembered_order_is_kept(self):
+        from app import LAYERS, merged_layer_order
+        default = list(reversed(LAYERS))
+        saved = list(LAYERS)  # upside down
+        self.assertEqual(merged_layer_order(saved + ["gone"], default), saved)
+
+
 class ShapesTest(unittest.TestCase):
     def test_square_outline_is_a_polygon_around_the_points(self):
         from shapes import blob
@@ -686,7 +771,7 @@ class ConfigTest(TempDirTest):
         self.assertEqual(config["colors"], tomllib.loads(DEFAULT_CONFIG)["colors"])
         self.assertEqual(config["approach"]["direction"], "z-")
         self.assertEqual(config["defaults"]["radius_nm"], 500.0)
-        self.assertEqual(config["map"]["annotation_shape"], "circle")
+        self.assertEqual(config["map"]["annotation_shape"], "square")
         self.assertEqual(config["colors"]["approach_done"], "#000000")
 
     def test_annotation_shape_is_checked(self):

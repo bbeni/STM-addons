@@ -39,11 +39,12 @@ import pyqtgraph as pg
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QFontDatabase, QKeySequence, QPainter, QPainterPath, QPainterPathStroker,
-    QPen,
+    QPen, QTransform,
 )
 from PyQt5.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGraphicsItem,
-    QGraphicsPathItem, QGraphicsSimpleTextItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+    QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem, QListWidget, QListWidgetItem,
+    QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QShortcut,
     QSizePolicy, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -52,8 +53,9 @@ from backend import NanonisError
 from config import ANNOTATION_SHAPES, UI_STATE_PATH, load_ui_state, save_ui_state
 from history import (
     DELETABLE, DIRECTIONS, FIXED_FIELDS, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop,
-    Crash, Delete, Edit, Label, Labels, Move, MoveStop, Sample, SessionStart,
+    Crash, Delete, Edit, Image, Label, Labels, Move, MoveStop, Sample, SessionStart,
 )
+from pictures import from_file, from_mime, pixmap
 from shapes import arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
 from timeline import (
     Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
@@ -90,8 +92,14 @@ SYMBOLS = {"clean": "smile", "flat": "smile", "dirty": "frown", "tip shaped": "s
 TIMELINE_INDEX = Qt.UserRole  # on each row: the timeline index it shows
 BUNDLE_KEY = Qt.UserRole + 1  # on each bundle: its first seq, to keep it open on refills
 
-# Map layers, bottom to top. The tip is always drawn on top of them.
-LAYERS = ("sample", "annotations", "crashes", "path", "approaches", "plan", "labels")
+# Map layers, bottom to top by default; the user can reorder them. The tip is
+# always drawn on top of them.
+# Intent (2026-12-22): background pictures at the bottom, and "a specific fg scan
+# images layer that is default above sample but below the path and labels".
+LAYERS = ("background images", "sample", "foreground images", "annotations", "crashes", "path",
+          "approaches", "plan", "labels")
+IMAGE_LAYERS = {"foreground": "foreground images", "background": "background images"}
+IMAGE_SIZE_nm = {"foreground": 100.0, "background": 200_000.0}  # a new picture: a scan, a sample photo
 TIP_Z = len(LAYERS)
 
 MIN_VIEW_nm = 2000  # fitting never zooms in closer than this
@@ -113,6 +121,25 @@ def timestamp(event):
 
 def first_line(text):
     return text.strip().splitlines()[0] if text.strip() else ""
+
+
+def merged_layer_order(saved, default):
+    """A remembered layer order (top first), with layers it does not know yet
+    put back below the layer they follow by default."""
+    order = [layer for layer in saved if layer in default]
+    for i, layer in enumerate(default):
+        if layer not in order:
+            above = [other for other in default[:i] if other in order]
+            order.insert(order.index(above[-1]) + 1 if above else 0, layer)
+    return order
+
+
+def image_transform(image, width_px, height_px):
+    """From the picture's pixels to the map: centred, stretched, turned
+    counterclockwise, and upright (pixel rows run down, the map's y up)."""
+    return (QTransform().translate(image.x_nm, image.y_nm).rotate(image.rotation_deg)
+            .scale(image.width_nm / width_px, -image.height_nm / height_px)
+            .translate(-width_px / 2, -height_px / 2))
 
 
 def label_text(label):
@@ -147,6 +174,9 @@ def describe(event, label=None):
             hidden = [label_text(x) for x in event.labels if x.hidden]
             shown = ", ".join(label_text(x) for x in event.labels if not x.hidden)
             return f"labels: {shown}" + (f"  (hidden: {', '.join(hidden)})" if hidden else "")
+        case Image():
+            return (f"image {event.name}: {event.layer}, {length_text(event.width_nm)} × "
+                    f"{length_text(event.height_nm)}" + (f", turned {event.rotation_deg:g}°" if event.rotation_deg else ""))
     return event.type
 
 
@@ -256,6 +286,11 @@ class MapView(pg.PlotWidget):
         self.extent = []  # (x_nm, y_nm, radius_nm) that fitting keeps in view
         self.layer_items = {layer: [] for layer in LAYERS}
         self.layer_visible = {layer: True for layer in LAYERS}
+        self.layer_order = list(LAYERS)  # bottom to top
+        self.image_items = {}  # seq -> the item drawing that image
+        self.preview = None  # (Image event, seq of the image it stands in for, or None)
+        self.preview_items = []
+        self.preview_hidden = None  # (item, was visible) of the image a preview stands in for
         self.scale_bar = ScaleBar(self)
 
     def fit(self):
@@ -310,15 +345,70 @@ class MapView(pg.PlotWidget):
         for item in self.layer_items[layer]:
             item.setVisible(visible)
 
+    def set_layer_order(self, bottom_to_top):
+        """Intent (2026-12-22): "layers can be reordered with drag and drop"."""
+        self.layer_order = list(bottom_to_top)
+        for layer, items in self.layer_items.items():
+            for item in items:
+                item.setZValue(self.layer_order.index(layer))
+
     def add(self, layer, item):
         """Draw item in a layer; layer None (the tip) is always shown, on top."""
         if layer is None:
             item.setZValue(TIP_Z)
         else:
-            item.setZValue(LAYERS.index(layer))
+            item.setZValue(self.layer_order.index(layer))
             item.setVisible(self.layer_visible[layer])
             self.layer_items[layer].append(item)
         self.addItem(item, ignoreBounds=True)
+
+    def image_item(self, image):
+        picture = pixmap(image.image)
+        item = QGraphicsPixmapItem(picture)
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setTransform(image_transform(image, picture.width(), picture.height()))
+        item.setToolTip(f"{image.name}\n{length_text(image.width_nm)} × {length_text(image.height_nm)}, "
+                        f"turned {image.rotation_deg:g}°")
+        return item
+
+    def draw_images(self, images):
+        self.image_items = {}
+        for image in images:
+            item = self.image_item(image)
+            self.add(IMAGE_LAYERS[image.layer], item)
+            self.image_items[image.seq] = item
+            if image.layer == "foreground":  # a photo of the whole sample would always zoom out
+                half_nm = math.hypot(image.width_nm, image.height_nm) / 2
+                self.extent.append((image.x_nm, image.y_nm, half_nm))
+
+    def preview_image(self, image, replaces=None):
+        """Show an image being added or edited, with a dashed frame, in its layer;
+        while it stands in for image `replaces`, that one is hidden. None ends it.
+
+        Intent (2026-12-22): "during editing rotation, position, width, height the
+        image should already appear in the map (respective layer)"."""
+        for item in self.preview_items:
+            self.removeItem(item)
+        self.preview_items = []
+        if self.preview_hidden:  # the image stood in for shows again, as it was
+            self.preview_hidden[0].setVisible(self.preview_hidden[1])
+            self.preview_hidden = None
+        self.preview = (image, replaces) if image else None
+        if image is None:
+            return
+        if replaces in self.image_items:
+            hidden = self.image_items[replaces]
+            self.preview_hidden = (hidden, hidden.isVisible())
+            hidden.setVisible(False)
+        item = self.image_item(image)
+        picture = item.pixmap()
+        frame = QGraphicsRectItem(0, 0, picture.width(), picture.height(), item)
+        pen = QPen(QColor("#d62728"), 2, Qt.DashLine)
+        pen.setCosmetic(True)  # the same on screen however the picture is stretched
+        frame.setPen(pen)
+        item.setZValue(self.layer_order.index(IMAGE_LAYERS[image.layer]))
+        self.addItem(item, ignoreBounds=True)
+        self.preview_items = [item]
 
     def set_annotation_shape(self, shape):
         """Intent (2026-12-21): "a dropdown that selects between circle and square
@@ -333,11 +423,13 @@ class MapView(pg.PlotWidget):
         self.drawn = (state, now, plan)
         self.label = label_lookup(state)  # the labels of the state drawn, so looking back shows the old ones
         self.clear()
+        self.preview_items, self.preview_hidden = [], None  # cleared with the rest; drawn again below
         self.layer_items = {layer: [] for layer in LAYERS}
         self.extent = [(state.x_nm, state.y_nm, 0)]
         self.glyph_slots = {}  # glyphs already placed next to a point
         labels = []  # (x_nm, y_nm, text, color, shrinks when zoomed out), placed together at the end
 
+        self.draw_images(state.images)
         self.draw_clouds(state.approaches)
         for mark in state.marks:
             self.draw_mark(mark)
@@ -354,6 +446,8 @@ class MapView(pg.PlotWidget):
         self.draw_tip(state, QColor(self.colors["tip"]))
         labels.append((state.x_nm, state.y_nm, "tip" if now is None else "then", self.colors["tip"], False))
         self.draw_labels(labels)
+        if self.preview:
+            self.preview_image(*self.preview)
         if self.auto_fit:
             self.fit_view()
         self.update_label_size(force=True)
@@ -664,6 +758,126 @@ def field_editor(event, name, value, labels, xy_moves):
     raise ValueError(f"no editor for {name}")
 
 
+class ImageFields(QWidget):
+    """The picture of an image event and where it goes.
+
+    Intent (2026-12-22): choose an image on disk, drop it here, or paste a
+    screenshot; "just show a preview of the image [...] small [...] not rotated
+    and stretched"; then position, width, height and rotation. Every change is
+    passed to on_change, so the map can show the image as it will be."""
+
+    PREVIEW_px = 120
+
+    def __init__(self, values, on_change, paste=True):
+        super().__init__()
+        self.values_now = dict(values)  # field name -> value, of an Image event
+        self.on_change = on_change
+        self.setAcceptDrops(True)
+        form = QFormLayout(self)
+        form.setContentsMargins(0, 0, 0, 0)
+
+        self.preview = QLabel(alignment=Qt.AlignCenter)
+        self.preview.setFixedSize(self.PREVIEW_px, self.PREVIEW_px)
+        self.preview.setStyleSheet("border: 1px dashed #9aa0a6; color: #777;")
+        self.name_label = QLabel(wordWrap=True)
+        sources = QVBoxLayout()
+        sources.addWidget(QPushButton("Choose file…", clicked=self.choose_file))
+        if paste:
+            sources.addWidget(QPushButton("Paste", clicked=self.paste))
+        sources.addWidget(QLabel("<small>or drop a picture here</small>"))
+        sources.addWidget(self.name_label)
+        sources.addStretch()
+        row = QHBoxLayout()
+        row.addWidget(self.preview)
+        row.addLayout(sources, stretch=1)
+        form.addRow("picture", row)
+
+        self.layer_box = QComboBox()
+        self.layer_box.addItem("foreground (scan images)", "foreground")
+        self.layer_box.addItem("background", "background")
+        self.layer_box.setCurrentIndex(self.layer_box.findData(values["layer"]))
+        form.addRow("layer", self.layer_box)
+        self.spins = {}
+        for name, text, unit, low in (("x_nm", "centre x", "nm", -1e9), ("y_nm", "centre y", "nm", -1e9),
+                                      ("width_nm", "width", "nm", 0.001), ("height_nm", "height", "nm", 0.001),
+                                      ("rotation_deg", "rotation", "°", -360)):
+            spin = QDoubleSpinBox(minimum=low, maximum=1e9 if unit == "nm" else 360, decimals=1,
+                                  value=values[name], suffix=f" {unit}")
+            if name == "rotation_deg":
+                spin.setWrapping(True)
+                spin.setToolTip("counterclockwise, about the centre")
+            spin.valueChanged.connect(self.changed)
+            form.addRow(text, spin)
+            self.spins[name] = spin
+        self.layer_box.currentIndexChanged.connect(self.layer_changed)
+        self.show_picture()
+
+    def values(self):
+        values = dict(self.values_now, layer=self.layer_box.currentData())
+        values.update({name: spin.value() for name, spin in self.spins.items()})
+        return values
+
+    def has_picture(self):
+        return bool(self.values_now["image"])
+
+    def set_picture(self, picture):
+        name, image, image_format = picture
+        self.values_now.update(name=name, image=image, image_format=image_format)
+        self.show_picture()
+        self.changed()
+
+    def show_picture(self):
+        if self.has_picture():
+            self.preview.setPixmap(pixmap(self.values_now["image"]).scaled(
+                self.PREVIEW_px - 4, self.PREVIEW_px - 4, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.name_label.setText(self.values_now["name"])
+        else:
+            self.preview.setText("no picture yet")
+
+    def layer_changed(self):
+        """A size still at the other layer's default takes this layer's."""
+        layer = self.layer_box.currentData()
+        other = next(name for name in IMAGE_SIZE_nm if name != layer)
+        for name in ("width_nm", "height_nm"):
+            if math.isclose(self.spins[name].value(), IMAGE_SIZE_nm[other]):
+                self.spins[name].setValue(IMAGE_SIZE_nm[layer])
+        self.changed()
+
+    def changed(self):
+        if self.has_picture():
+            self.on_change(self.values())
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a picture", "",
+                                              "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff)")
+        if path:
+            self.load(lambda: from_file(path))
+
+    def paste(self):
+        picture = from_mime(QApplication.clipboard().mimeData())
+        if picture is None:
+            QMessageBox.information(self, "Paste", "There is no picture on the clipboard.")
+        else:
+            self.set_picture(picture)
+
+    def load(self, read):
+        try:
+            self.set_picture(read())
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Picture", str(error))
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasImage():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        picture = from_mime(event.mimeData())
+        if picture is None:
+            QMessageBox.warning(self, "Picture", "That is not a picture.")
+        else:
+            self.set_picture(picture)
+
+
 class EditDialog(QDialog):
     """All parameters of one event of the timeline.
 
@@ -671,17 +885,26 @@ class EditDialog(QDialog):
     press edit: and all parameters can be updated." When and where it happened
     stay."""
 
-    def __init__(self, parent, event, labels, xy_moves):
+    def __init__(self, parent, event, labels, xy_moves, preview=None):
         super().__init__(parent, windowTitle=f"Edit #{event.seq}")
         self.event = event
         self.readers = {}  # field name -> function giving the value in the dialog
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(f"<b>#{event.seq}</b> {timestamp(event)}: {describe(event)}"))
-        form = QFormLayout()
-        for name in (f.name for f in fields(event) if f.name not in FIXED_FIELDS):
-            widget, self.readers[name] = field_editor(event, name, getattr(event, name), labels, xy_moves)
-            form.addRow(FIELD_TEXTS.get(name, name), widget)
-        layout.addLayout(form)
+        names = [f.name for f in fields(event) if f.name not in FIXED_FIELDS]
+        if isinstance(event, Image):
+            # "the edit event for that should also give the same options to replace
+            # image (no copy paste here), change position, rotation, width etc."
+            image_fields = ImageFields({name: getattr(event, name) for name in names},
+                                       lambda values: preview(values, event.seq), paste=False)
+            self.readers = {name: lambda name=name: image_fields.values()[name] for name in names}
+            layout.addWidget(image_fields)
+        else:
+            form = QFormLayout()
+            for name in names:
+                widget, self.readers[name] = field_editor(event, name, getattr(event, name), labels, xy_moves)
+                form.addRow(FIELD_TEXTS.get(name, name), widget)
+            layout.addLayout(form)
         layout.addWidget(QLabel("<small>The change is recorded in the history; the old values stay in "
                                 "the file.</small>", wordWrap=True))
         layout.addWidget(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
@@ -705,7 +928,7 @@ class EditDialog(QDialog):
 
 # What can be added by hand, the first one being the default.
 ADDABLE = {"approach stopped": ApproachStop, "approach steps": ApproachSteps, "move": Move,
-           "annotation": Annotate, "crash": Crash}
+           "annotation": Annotate, "crash": Crash, "image": Image}
 
 
 class AddEventDialog(QDialog):
@@ -716,17 +939,23 @@ class AddEventDialog(QDialog):
 
     places: {"after selected": (after_seq, timeline index), ...}, the possible
     ones. prepare(kind, index): a draft event of that kind with values that fit
-    there, and the labels and x/y moves of that point."""
+    there (for an image, a dict of them), and the labels and x/y moves of that
+    point. An image starts with `picture` if given, and is shown on the map
+    through preview(values or None) while it is set up."""
 
-    def __init__(self, parent, places, prepare):
+    def __init__(self, parent, places, prepare, kind=None, picture=None, preview=None):
         super().__init__(parent, windowTitle="Add an event")
         self.places, self.prepare = places, prepare
+        self.picture, self.preview = picture, preview or (lambda values: None)
+        self.image_fields = None
         layout = QVBoxLayout(self)
         top = QFormLayout()
         self.place_box = QComboBox()
         self.place_box.addItems(places)
         self.kind_box = QComboBox()
         self.kind_box.addItems(ADDABLE)
+        if kind:
+            self.kind_box.setCurrentText(kind)
         top.addRow("where", self.place_box)
         top.addRow("event", self.kind_box)
         layout.addLayout(top)
@@ -744,21 +973,72 @@ class AddEventDialog(QDialog):
 
     def show_fields(self):
         """The lower part: the fields of the chosen event, filled to fit the place."""
+        if self.image_fields and self.image_fields.has_picture():
+            self.picture = tuple(self.image_fields.values()[name] for name in ("name", "image", "image_format"))
         while self.fields_form.rowCount():
             self.fields_form.removeRow(0)
+        self.image_fields = None
+        self.preview(None)
         _, index = self.places[self.place_box.currentText()]
-        self.draft, labels, xy_moves = self.prepare(ADDABLE[self.kind_box.currentText()], index)
+        kind = ADDABLE[self.kind_box.currentText()]
+        self.draft, labels, xy_moves = self.prepare(kind, index)
+        self.kind = kind
         self.fields_box.setTitle(self.kind_box.currentText())
         self.readers = {}
-        for name in (f.name for f in fields(self.draft) if f.name not in FIXED_FIELDS):
-            widget, self.readers[name] = field_editor(self.draft, name, getattr(self.draft, name), labels, xy_moves)
-            self.fields_form.addRow(FIELD_TEXTS.get(name, name), widget)
+        if kind is Image:
+            self.image_fields = ImageFields(self.draft, self.preview)
+            self.fields_form.addRow(self.image_fields)
+            if self.picture:
+                self.image_fields.set_picture(self.picture)
+        else:
+            for name in (f.name for f in fields(self.draft) if f.name not in FIXED_FIELDS):
+                widget, self.readers[name] = field_editor(self.draft, name, getattr(self.draft, name), labels, xy_moves)
+                self.fields_form.addRow(FIELD_TEXTS.get(name, name), widget)
         self.adjustSize()
+
+    def accept(self):
+        if self.image_fields and not self.image_fields.has_picture():
+            QMessageBox.information(self, "Add an image", "Choose, drop or paste a picture first.")
+            return
+        super().accept()
+
+    def done(self, result):
+        self.preview(None)  # the image is drawn for real once it is recorded
+        super().done(result)
 
     def new_event(self):
         after_seq, _ = self.places[self.place_box.currentText()]
+        if self.image_fields:
+            return Image(**self.image_fields.values(), after_seq=after_seq)
         values = {name: read() for name, read in self.readers.items()}
         return type(self.draft)(**values, after_seq=after_seq)
+
+
+class LayerList(QListWidget):
+    """The map layers, top one first, each with a tick to show it.
+
+    Intent (2026-12-22): "layers can be reordered with drag and drop, similar to
+    layers in photoshop or gimp"."""
+
+    def __init__(self, top_first, hidden, on_change):
+        super().__init__()
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setToolTip("Drag a layer up or down; the one on top is drawn on top. The tick shows it.")
+        for layer in top_first:
+            item = QListWidgetItem(layer)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
+            item.setCheckState(Qt.Unchecked if layer in hidden else Qt.Checked)
+            self.addItem(item)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.model().rowsMoved.connect(lambda *_: on_change())
+        self.itemChanged.connect(lambda *_: on_change())
+
+    def top_first(self):
+        return [self.item(row).text() for row in range(self.count())]
+
+    def hidden(self):
+        return [self.item(row).text() for row in range(self.count()) if self.item(row).checkState() != Qt.Checked]
 
 
 class LabelsDialog(QDialog):
@@ -868,6 +1148,12 @@ class MainWindow(QMainWindow):
         self.event_items = []  # the row of each event of the timeline
         for keys in (QKeySequence.Delete, QKeySequence(Qt.Key_Backspace)):
             QShortcut(keys, self.events_tree, activated=self.delete_selected, context=Qt.WidgetShortcut)
+        # STOP is reachable even with the controls panel hidden
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.stop)
+        # Intent (2026-12-22): "when you paste ctrl-v or apple-v an image with the program
+        # in foreground it should launch this add". A text field being typed in keeps
+        # its own paste: Qt gives it the keys first.
+        QShortcut(QKeySequence.Paste, self, activated=self.paste_image)
         self.tag_boxes = {}  # label id -> check box
         self.offered_labels = None  # the labels the check boxes were made for
         self.build_layout(simulated)
@@ -888,18 +1174,23 @@ class MainWindow(QMainWindow):
         bottom.setSizes([330, 670])
         bottom.setStretchFactor(0, 1)
         bottom.setStretchFactor(1, 2)
-        left = QSplitter(Qt.Vertical)
-        left.addWidget(self.map_box())
-        left.addWidget(bottom)
-        left.setSizes([630, 310])
+        center = QSplitter(Qt.Vertical)
+        center.addWidget(self.map)
+        center.addWidget(bottom)
+        center.setSizes([630, 310])
+        self.setCentralWidget(center)
 
+        # Intent (2026-12-22): "move the view stuff to a left column [...] move the
+        # sample stuff [...] in the top of the new left panel with layers. just make
+        # the left panel not too wide." And "make the right panel not stretchy and
+        # toggleable": both are dock panels the View menu shows and hides.
+        self.left_dock = self.dock("Sample and layers", self.left_panel(), Qt.LeftDockWidgetArea)
         controls = QWidget()
         column = QVBoxLayout(controls)
         if simulated:
             banner = QLabel("SIMULATION – no hardware is moved")
             banner.setStyleSheet("background:#ffb000; font-weight:bold; padding:6px;")
             column.addWidget(banner)
-        column.addWidget(self.sample_box())
         rules = QLabel("Move and approach <b>only with these buttons</b>, never in Nanonis. "
                        "<a href='#'>Why?</a>", wordWrap=True)
         rules.linkActivated.connect(lambda _: QMessageBox.information(self, "How to use cartographer", RULES))
@@ -913,43 +1204,75 @@ class MainWindow(QMainWindow):
         self.controls_scroll = scroll = QScrollArea(widgetResizable=True)
         scroll.setWidget(controls)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.show_tag_boxes(self.timeline.state.labels)  # before measuring: they set the width
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        self.right_dock = self.dock("Controls", scroll, Qt.RightDockWidgetArea)
+        self.show_tag_boxes(self.timeline.state.labels)  # sets the width of the controls
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(left)
-        splitter.addWidget(scroll)
-        splitter.setSizes([1000, 420])
-        self.setCentralWidget(splitter)
+        view = self.menuBar().addMenu("View")
+        for dock, name, keys in ((self.left_dock, "left_panel", "Ctrl+1"), (self.right_dock, "right_panel", "Ctrl+2")):
+            action = dock.toggleViewAction()
+            action.setShortcut(QKeySequence(keys))
+            view.addAction(action)
+            dock.setVisible(self.ui_state.get(name, True))
+            action.toggled.connect(lambda on, name=name: self.remember(**{name: on}))
+        view.addSeparator()
+        view.addAction("Fit the map", self.map.fit, QKeySequence("Ctrl+0"))
         self.resize(1440, 960)
 
-    def map_box(self):
-        box = QWidget()
-        layout = QVBoxLayout(box)
-        layout.setContentsMargins(0, 0, 0, 0)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Show:"))
-        for layer in LAYERS:
-            checkbox = QCheckBox(layer, checked=True)
-            checkbox.toggled.connect(lambda on, layer=layer: self.map.set_layer_visible(layer, on))
-            row.addWidget(checkbox)
-        row.addStretch()
-        row.addWidget(QLabel("Annotations:"))
+    def dock(self, title, widget, area):
+        dock = QDockWidget(title, self)
+        dock.setObjectName(title)
+        dock.setFeatures(QDockWidget.DockWidgetClosable)  # no floating or moving: it stays tidy
+        dock.setWidget(widget)
+        self.addDockWidget(area, dock)
+        return dock
+
+    def left_panel(self):
+        panel = QWidget()
+        column = QVBoxLayout(panel)
+        column.addWidget(self.sample_box())
+        layers_box = QGroupBox("Map layers")
+        layers = QVBoxLayout(layers_box)
+        default = list(reversed(LAYERS))  # top first, as listed
+        top_first = merged_layer_order(self.ui_state.get("layers", default), default)
+        hidden = self.ui_state.get("hidden_layers", [])
+        self.layer_list = LayerList(top_first, hidden, self.layers_changed)
+        layers.addWidget(self.layer_list)
+        layers.addWidget(QLabel("<small>Drag to reorder; the top one is drawn on top.</small>", wordWrap=True))
+        shape_row = QFormLayout()
         shape = QComboBox()
         shape.addItems(ANNOTATION_SHAPES)
-        shape.setCurrentText(self.map.annotation_shape)
-        shape.currentTextChanged.connect(self.map.set_annotation_shape)
-        row.addWidget(shape)
-        row.addWidget(QPushButton("Fit", clicked=self.map.fit))
-        layout.addLayout(row)
-        layout.addWidget(self.map)
-        return box
+        shape.setCurrentText(self.ui_state.get("annotation_shape", self.map.annotation_shape))
+        shape.currentTextChanged.connect(self.set_annotation_shape)
+        shape_row.addRow("Shapes", shape)
+        layers.addLayout(shape_row)
+        layers.addWidget(QPushButton("Fit the map", clicked=self.map.fit))
+        column.addWidget(layers_box, stretch=1)  # the list takes the height, so every layer shows
+        panel.setFixedWidth(270)
+        self.layers_changed(remember=False)
+        self.set_annotation_shape(shape.currentText(), remember=False)
+        return panel
+
+    def layers_changed(self, remember=True):
+        top_first, hidden = self.layer_list.top_first(), self.layer_list.hidden()
+        self.map.set_layer_order(list(reversed(top_first)))
+        for layer in LAYERS:
+            self.map.set_layer_visible(layer, layer not in hidden)
+        if remember:
+            self.remember(layers=top_first, hidden_layers=hidden)
+
+    def set_annotation_shape(self, shape, remember=True):
+        self.map.set_annotation_shape(shape)
+        self.view3d.set_square(shape == "square")
+        if remember:
+            self.remember(annotation_shape=shape)
 
     def sample_box(self):
         box = QGroupBox("Sample")
-        layout = QHBoxLayout(box)
+        layout = QVBoxLayout(box)
         self.sample_label = QLabel(wordWrap=True)
-        layout.addWidget(self.sample_label, stretch=1)
-        layout.addWidget(QPushButton("Edit…", clicked=self.edit_sample))
+        layout.addWidget(self.sample_label)
+        layout.addWidget(QPushButton("Edit…", clicked=self.edit_sample), alignment=Qt.AlignLeft)
         return box
 
     def status_box(self):
@@ -982,31 +1305,52 @@ class MainWindow(QMainWindow):
         return box
 
     def move_box(self):
+        """Intent (2026-12-22): "make the X+ X- Y+ Y- Z+ Z- buttons nicer with arrows
+        (just arrows) and make them non stretchy. make also the stop button non
+        stretchy and add the number of steps as stretchy element to the left of it.
+        then the approach button should also not be stretchy"."""
         box = QGroupBox("Coarse move (one axis at a time)")
-        grid = QGridLayout(box)
+        layout = QVBoxLayout(box)
+        grid = QGridLayout()
+        grid.setSpacing(4)
         self.move_buttons = {}
-        # a cross for x/y, a column for z
-        for direction, row, col in (("y+", 0, 1), ("x-", 1, 0), ("x+", 1, 2), ("y-", 2, 1),
-                                    ("z+", 0, 3), ("z-", 2, 3)):
-            button = QPushButton(direction.upper(), clicked=lambda _, d=direction: self.start_move(d))
-            button.setMinimumHeight(44)
+        # a cross for x/y as on the map, a column for z
+        for direction, arrow, row, col, tip in (
+                ("y+", "↑", 0, 1, "y+"), ("x-", "←", 1, 0, "x−"), ("x+", "→", 1, 2, "x+"), ("y-", "↓", 2, 1, "y−"),
+                ("z+", "↑", 0, 4, "z+: retract, away from the sample"), ("z-", "↓", 2, 4, "z−: toward the sample")):
+            button = QPushButton(arrow, clicked=lambda _, d=direction: self.start_move(d))
+            button.setFixedSize(52, 46)
+            button.setStyleSheet("font-size: 20pt;")
+            button.setToolTip(tip)
             grid.addWidget(button, row, col)
             self.move_buttons[direction] = button
-        grid.addWidget(QLabel("z+ retracts", alignment=Qt.AlignCenter), 1, 3)
+        grid.addWidget(QLabel("x, y", alignment=Qt.AlignCenter), 1, 1)
+        grid.addWidget(QLabel("z", alignment=Qt.AlignCenter), 1, 4)
+        grid.setColumnMinimumWidth(3, 18)
+        cross = QHBoxLayout()
+        cross.addLayout(grid)
+        cross.addStretch()
+        layout.addLayout(cross)
+        row = QHBoxLayout()
         self.nsteps_spin = QSpinBox(minimum=1, maximum=NSTEPS_MAX, value=self.config["defaults"]["nsteps"],
                                     suffix=" steps")
-        grid.addWidget(self.nsteps_spin, 3, 0, 1, 4)
+        row.addWidget(self.nsteps_spin, stretch=1)
         self.stop_button = QPushButton("STOP", clicked=self.stop)
-        self.stop_button.setStyleSheet("background:#d62728; color:white; font-weight:bold; padding:10px;")
-        grid.addWidget(self.stop_button, 4, 0, 1, 4)
+        self.stop_button.setToolTip("Stops the move, the way back and the approach (Esc)")
+        self.stop_button.setStyleSheet("background:#d62728; color:white; font-weight:bold; padding:8px 18px;")
+        self.stop_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        row.addWidget(self.stop_button)
+        layout.addLayout(row)
         return box
 
     def approach_box(self):
         box = QGroupBox("Auto approach")
         layout = QHBoxLayout(box)
         self.approach_button = QPushButton("Start approach", clicked=self.start_approach)
-        self.approach_button.setMinimumHeight(40)
+        self.approach_button.setFixedWidth(180)
+        self.approach_button.setMinimumHeight(36)
         layout.addWidget(self.approach_button)
+        layout.addStretch()
         return box
 
     def annotate_box(self):
@@ -1042,8 +1386,10 @@ class MainWindow(QMainWindow):
         box = QGroupBox("Timeline  (arrow keys step; double-click edits)")
         layout = QVBoxLayout(box)
         row = QHBoxLayout()
-        row.addWidget(QPushButton("◀", clicked=lambda: self.step(-1)))
-        row.addWidget(QPushButton("▶", clicked=lambda: self.step(+1)))
+        for arrow, direction in (("◀", -1), ("▶", +1)):
+            button = QPushButton(arrow, clicked=lambda _, d=direction: self.step(d))
+            button.setFixedWidth(40)
+            row.addWidget(button)
         row.addWidget(QPushButton("Now", clicked=lambda: self.view(len(self.events))))
         self.viewing_label = QLabel()
         # long texts are cut, rather than pushing the 3D view aside
@@ -1240,10 +1586,10 @@ class MainWindow(QMainWindow):
             self.tags_grid.addWidget(box, k // 4, k % 4)
             self.tag_boxes[label.id] = box
         self.offered_labels = offered
-        # the controls never get narrower than they need, so nothing is cut off
+        # the controls panel keeps one width, what they need, so nothing is cut off
         self.controls.adjustSize()
         needed_px = self.controls.sizeHint().width() + self.controls_scroll.verticalScrollBar().sizeHint().width()
-        self.controls_scroll.setMinimumWidth(max(self.controls_scroll.minimumWidth(), needed_px))
+        self.right_dock.setFixedWidth(max(self.right_dock.minimumWidth(), needed_px + 8))
 
     def selected_event(self):
         """The last event of the point being viewed, or None at the very start."""
@@ -1300,8 +1646,9 @@ class MainWindow(QMainWindow):
             accepted = dialog.exec() == QDialog.Accepted
             changes = {"labels": dialog.labels} if dialog.labels != event.labels else {}
         else:
-            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines))
+            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines), preview=self.preview_image)
             accepted = dialog.exec() == QDialog.Accepted
+            self.preview_image(None)
             changes = dialog.changes()
         if accepted and changes and self.record(Edit(target_seq=event.seq, changes=changes)) is not None:
             self.view(index)
@@ -1311,7 +1658,7 @@ class MainWindow(QMainWindow):
         """Remarks, and anything added by hand."""
         return isinstance(event, DELETABLE) or (event is not None and event.after_seq is not None)
 
-    def add_event(self):
+    def add_event(self, kind=None, picture=None):
         """Intent (2026-12-21): "add event feature to manually modify timeline"."""
         index = self.timeline.index
         places = {}
@@ -1320,8 +1667,11 @@ class MainWindow(QMainWindow):
         if index >= 2:
             places["before selected"] = (self.events[index - 2].seq, index - 1)
         places["at the end"] = (self.events[-1].seq, len(self.events))
-        dialog = AddEventDialog(self, places, self.prepare_event)
-        if dialog.exec() == QDialog.Accepted:
+        dialog = AddEventDialog(self, places, self.prepare_event, kind, picture,
+                                preview=lambda values: self.preview_image(values))
+        accepted = dialog.exec() == QDialog.Accepted
+        self.preview_image(None)
+        if accepted:
             try:
                 event = dialog.new_event()
             except (TypeError, ValueError) as error:
@@ -1329,9 +1679,29 @@ class MainWindow(QMainWindow):
                 return
             self.record(event)
 
+    def paste_image(self):
+        picture = from_mime(QApplication.clipboard().mimeData())
+        if picture is None:
+            self.statusBar().showMessage("Nothing to paste: copy a picture (or a picture file) first.", 5000)
+        else:
+            self.add_event(kind="image", picture=picture)
+
+    def preview_image(self, values, replaces=None):
+        """Show an image being added or edited on the map; None ends it."""
+        try:
+            image = Image(**values) if values else None
+        except (TypeError, ValueError):  # e.g. while a size is being typed
+            return
+        self.map.preview_image(image, replaces)
+
     def prepare_event(self, kind, index):
         """A draft event to add at timeline index, with values that fit there."""
         state = replay(self.events[:index])
+        if kind is Image:  # no picture yet, so no event: its values
+            layer = "foreground"  # Intent (2026-12-22): "default is foreground in all cases"
+            return ({"name": "", "image": "", "image_format": "", "layer": layer, "x_nm": state.x_nm,
+                     "y_nm": state.y_nm, "width_nm": IMAGE_SIZE_nm[layer], "height_nm": IMAGE_SIZE_nm[layer],
+                     "rotation_deg": 0.0}, state.labels, [])
         moves = [event for event in self.events[:index] if isinstance(event, Move)]
         if kind is ApproachStop:
             draft = ApproachStop(on_sample=state.on_sample)
