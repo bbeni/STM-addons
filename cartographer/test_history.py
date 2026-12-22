@@ -468,6 +468,13 @@ class ApproachOnSampleTest(unittest.TestCase):
         self.assertEqual([v.on_sample for v in state.visits], [True, False, False, False])
         self.assertFalse(state.on_sample)
 
+    def test_the_tip_height_at_a_stop_is_kept(self):
+        """The 3D view draws the sample there when no height is known (ignore z)."""
+        state = self.replay([SessionStart(step_nm=STEP_NM), move("z+", 3), ApproachStart(), ApproachStop(on_sample=True),
+                             ApproachSteps(direction="z-", nsteps=None)])
+        approach, = state.approaches
+        self.assertEqual((approach.tip_z_nm, approach.z_nm), (150.0, None))
+
     def test_running_approach_is_as_the_one_before(self):
         events = [SessionStart(step_nm=STEP_NM), ApproachStart(), ApproachStop(on_sample=False), ApproachStart()]
         running = self.replay(events).approaches[-1]
@@ -583,9 +590,26 @@ class ArrowTest(TempDirTest):
         self.assertAlmostEqual(bounds.top(), 0.0)  # the tip is the topmost point
         self.assertGreater(bounds.bottom(), 30)
 
+    def test_default_thickness(self):
+        self.assertEqual(Arrow(x_nm=0.0, y_nm=0.0).width_px, 8.0)
+
     def test_default_length_is_round(self):
         from app import nice_length
         self.assertEqual([nice_length(v) for v in (0.7, 3.4, 26.0, 999.0, 1500.0)], [0.5, 2, 20, 500, 1000])
+
+
+class AddListTest(unittest.TestCase):
+    def test_image_and_arrow_first_each_with_a_symbol(self):
+        from PyQt5.QtWidgets import QApplication
+        from app import ADDABLE, event_icon
+        app = QApplication.instance() or QApplication([])  # pictures need one
+        self.assertEqual(list(ADDABLE)[:2], ["image", "arrow"])
+        self.assertTrue(all(not event_icon(kind).isNull() for kind in ADDABLE.values()))
+        del app
+
+    def test_background_starts_see_through(self):
+        from app import LAYER_OPACITY
+        self.assertEqual(LAYER_OPACITY["background images"], 0.6)
 
 
 class LayerOrderTest(unittest.TestCase):

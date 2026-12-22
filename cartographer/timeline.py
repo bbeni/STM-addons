@@ -53,6 +53,7 @@ class Approach:
     on_sample: bool  # while it runs: as the approach before it
     done: bool = False  # the approach has stopped
     stop_seq: int = None  # its approach_stop, which says whether it found the sample
+    tip_z_nm: float = None  # where the tip was when it stopped, steps known or not
     z_nm: float = None  # None until the steps are known or assumed
     z_assumed: bool = False  # steps were unknown: z taken from the closest approach
 
@@ -193,6 +194,7 @@ def apply(state, event):
                 state.approaches.append(Approach(event.seq, state.x_nm, state.y_nm, event.on_sample))
             approach = state.approaches[-1]
             approach.done, approach.on_sample, approach.stop_seq = True, event.on_sample, event.seq
+            approach.tip_z_nm = state.z_nm
             # it tells whether this is the sample: here and from now on, until the next approach
             state.on_sample = event.on_sample
             if state.visits:

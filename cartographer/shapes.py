@@ -84,6 +84,14 @@ def arrow_head(angle_deg, scale=1.0):
     return QTransform().rotate(angle_deg).scale(scale, scale).map(head)
 
 
+def image_transform(image, width_px, height_px):
+    """From the picture's pixels to the map: centred, stretched, turned
+    counterclockwise, and upright (pixel rows run down, the map's y up)."""
+    return (QTransform().translate(image.x_nm, image.y_nm).rotate(image.rotation_deg)
+            .scale(image.width_nm / width_px, -image.height_nm / height_px)
+            .translate(-width_px / 2, -height_px / 2))
+
+
 def convex_hull(points):
     points = sorted(set(points))
     if len(points) <= 2:

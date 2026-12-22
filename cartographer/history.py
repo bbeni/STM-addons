@@ -276,7 +276,7 @@ class Arrow(Event):
     angle_deg: float = 90.0
     length_nm: float = 500.0
     color: str = "#000000"
-    width_px: float = 2.0
+    width_px: float = 8.0
     label: str = ""
 
     def __post_init__(self):

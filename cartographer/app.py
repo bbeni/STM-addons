@@ -38,12 +38,12 @@ from dataclasses import fields, replace
 import pyqtgraph as pg
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import (
-    QBrush, QColor, QFont, QFontDatabase, QKeySequence, QPainter, QPainterPath, QPainterPathStroker,
-    QPen, QPolygonF, QTransform,
+    QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence, QPixmap, QPainter, QPainterPath, QPainterPathStroker,
+    QPen, QPolygonF,
 )
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem, QListWidget, QListWidgetItem, QSplitterHandle,
+    QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QSlider,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem, QSplitterHandle,
     QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QShortcut,
     QDial, QLayout, QSpinBox, QSplitter, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -56,7 +56,7 @@ from history import (
     Arrow, Crash, Delete, Edit, Image, Label, Labels, Move, MoveStop, Sample, SessionStart,
 )
 from pictures import from_file, from_mime, pixmap
-from shapes import arrow_head, arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
+from shapes import arrow_head, arrow_path, blob, image_transform, face_path, length_text, star_path, tip_path, translucent
 from timeline import (
     Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
 )
@@ -99,6 +99,8 @@ BUNDLE_KEY = Qt.UserRole + 1  # on each bundle: its first seq, to keep it open o
 LAYERS = ("background images", "sample", "foreground images", "annotations", "crashes", "path",
           "approaches", "plan", "arrows", "labels")
 IMAGE_LAYERS = {"foreground": "foreground images", "background": "background images"}
+# The layers with an opacity slider, and how opaque they start.
+LAYER_OPACITY = {"background images": 0.6, "foreground images": 1.0, "annotations": 1.0, "sample": 1.0}
 IMAGE_SIZE_nm = {"foreground": 100.0, "background": 200_000.0}  # a new picture: a scan, a sample photo
 TIP_Z = len(LAYERS)
 
@@ -123,6 +125,14 @@ def first_line(text):
     return text.strip().splitlines()[0] if text.strip() else ""
 
 
+ARROW_SHAFT_END = 9  # the shaft stops this far (in head units) short of the tip, inside the head
+
+
+def arrow_head_scale(width_px):
+    """How big the head is drawn (1: 17 pixels long) for a line this thick."""
+    return 0.5 + 0.15 * width_px
+
+
 def nice_length(length_nm):
     """The 1, 2 or 5 times a power of ten at or below length_nm."""
     step = 10 ** math.floor(math.log10(length_nm))
@@ -138,14 +148,6 @@ def merged_layer_order(saved, default):
             above = [other for other in default[:i] if other in order]
             order.insert(order.index(above[-1]) + 1 if above else 0, layer)
     return order
-
-
-def image_transform(image, width_px, height_px):
-    """From the picture's pixels to the map: centred, stretched, turned
-    counterclockwise, and upright (pixel rows run down, the map's y up)."""
-    return (QTransform().translate(image.x_nm, image.y_nm).rotate(image.rotation_deg)
-            .scale(image.width_nm / width_px, -image.height_nm / height_px)
-            .translate(-width_px / 2, -height_px / 2))
 
 
 def label_text(label):
@@ -292,12 +294,15 @@ class MapView(pg.PlotWidget):
         box.sigRangeChanged.connect(self.update_scale_bar)
         box.sigRangeChanged.connect(self.update_label_size)
         self.shrinking_labels = []  # (TextItem, its full-size font)
+        self.arrow_shafts = []  # (shaft item, tail, tip, how many pixels short of the tip it ends)
+        box.sigRangeChanged.connect(self.fit_shafts)
         self.label_scale = 1.0
         self.auto_fit = True  # fit after every change, until the user zooms or pans
         self.extent = []  # (x_nm, y_nm, radius_nm) that fitting keeps in view
         self.layer_items = {layer: [] for layer in LAYERS}
         self.layer_visible = {layer: True for layer in LAYERS}
         self.layer_order = list(LAYERS)  # bottom to top
+        self.layer_opacity = {layer: LAYER_OPACITY.get(layer, 1.0) for layer in LAYERS}
         self.pickable = {}  # seq of a picture or arrow -> the items drawing it
         self.preview = None  # (Image event, seq of the image it stands in for, or None)
         self.preview_items = []
@@ -356,6 +361,11 @@ class MapView(pg.PlotWidget):
         for item in self.layer_items[layer]:
             item.setVisible(visible)
 
+    def set_layer_opacity(self, layer, opacity):
+        self.layer_opacity[layer] = opacity
+        for item in self.layer_items[layer]:
+            item.setOpacity(opacity)
+
     def set_layer_order(self, bottom_to_top):
         """Intent (2026-12-22): "layers can be reordered with drag and drop"."""
         self.layer_order = list(bottom_to_top)
@@ -370,6 +380,7 @@ class MapView(pg.PlotWidget):
         else:
             item.setZValue(self.layer_order.index(layer))
             item.setVisible(self.layer_visible[layer])
+            item.setOpacity(self.layer_opacity[layer])
             self.layer_items[layer].append(item)
         self.addItem(item, ignoreBounds=True)
 
@@ -420,8 +431,13 @@ class MapView(pg.PlotWidget):
         pen.setCapStyle(Qt.FlatCap)
         shaft.setPen(pen)
         # on screen y points down, so the angle is mirrored; the head grows with the line
-        head = Glyph(arrow_head(-arrow.angle_deg, 0.6 + 0.2 * arrow.width_px), arrow.x_nm, arrow.y_nm, color,
-                     outline=None)
+        scale = arrow_head_scale(arrow.width_px)
+        head = Glyph(arrow_head(-arrow.angle_deg, scale), arrow.x_nm, arrow.y_nm, color, outline=None)
+        # Intent (2026-12-22): "it looks wonky for thicker ones as the line sticks out at
+        # the tip (fix that)": the shaft stops inside the head, where it is wide enough
+        # to cover it. That is pixels from the tip, so it is set again at every zoom.
+        self.arrow_shafts.append((shaft, tail_nm, (arrow.x_nm, arrow.y_nm), ARROW_SHAFT_END * scale))
+        self.fit_shaft(*self.arrow_shafts[-1])
         items = [shaft, head]
         if arrow.label:
             away = (-math.cos(angle), math.sin(angle))  # from the head to the tail, on screen
@@ -435,6 +451,21 @@ class MapView(pg.PlotWidget):
         for item in items:
             item.setToolTip(arrow.label or "arrow")
         return items, tail_nm
+
+    def fit_shaft(self, shaft, tail_nm, tip_nm, back_px):
+        nm_per_px = self.getViewBox().viewPixelSize()[0]
+        length_nm = math.dist(tail_nm, tip_nm)
+        if not (nm_per_px > 0 and math.isfinite(nm_per_px)) or length_nm == 0:
+            return
+        keep = max(0.0, 1 - back_px * nm_per_px / length_nm)  # zoomed far out, the head is all there is
+        line = QPainterPath()
+        line.moveTo(*tail_nm)
+        line.lineTo(tail_nm[0] + keep * (tip_nm[0] - tail_nm[0]), tail_nm[1] + keep * (tip_nm[1] - tail_nm[1]))
+        shaft.setPath(line)
+
+    def fit_shafts(self, *_):
+        for shaft in self.arrow_shafts:
+            self.fit_shaft(*shaft)
 
     def draw_arrows(self, arrows):
         """Intent (2026-12-22): "arrow that has angle, length, color, thickness, and
@@ -477,6 +508,7 @@ class MapView(pg.PlotWidget):
             items, layer = self.arrow_items(event)[0], "arrows"
         for item in items:
             item.setZValue(self.layer_order.index(layer))
+            item.setOpacity(self.layer_opacity[layer])
             self.addItem(item, ignoreBounds=True)
         self.preview_items = items
 
@@ -496,6 +528,7 @@ class MapView(pg.PlotWidget):
         self.preview_items, self.preview_hidden = [], []  # cleared with the rest; drawn again below
         self.pickable = {}
         self.shrinking_labels = []
+        self.arrow_shafts = []
         self.layer_items = {layer: [] for layer in LAYERS}
         self.extent = [(state.x_nm, state.y_nm, 0)]
         self.glyph_slots = {}  # glyphs already placed next to a point
@@ -542,7 +575,7 @@ class MapView(pg.PlotWidget):
                 continue
             cloud = QGraphicsPathItem(blob(points_nm, self.cloud_radius_nm, square=self.annotation_shape == "square"))
             cloud.setPen(QPen(Qt.NoPen))
-            cloud.setBrush(QBrush(translucent(color, 45)))
+            cloud.setBrush(QBrush(translucent(color, 70)))
             self.add("sample", cloud)
 
     def draw_path(self, visits):
@@ -919,6 +952,15 @@ class ImageFields(QWidget):
             grid.addWidget(QLabel(text), row_index, 0)
             grid.addWidget(spin, row_index, 1)
             self.spins[name] = spin
+        # Intent (2026-12-22): "the rotating knob is nice also add it to the picture
+        # rotation". Its pointer shows where the top of the picture points.
+        self.dial = QDial(minimum=0, maximum=359, wrapping=True, notchesVisible=True)
+        self.dial.setFixedSize(64, 64)
+        self.dial.setToolTip("Turn to rotate the picture: the pointer shows its top")
+        self.dial.setValue(self.dial_value(values["rotation_deg"]))
+        self.dial.valueChanged.connect(lambda value: self.spins["rotation_deg"].setValue(((180 - value) + 180) % 360 - 180))
+        self.spins["rotation_deg"].valueChanged.connect(self.rotation_changed)
+        grid.addWidget(self.dial, 7, 1)
         self.chain = ChainButton(keep_aspect)
         grid.addWidget(self.chain, 4, 2, 2, 1)  # beside width and height
         grid.setColumnStretch(1, 1)
@@ -932,6 +974,18 @@ class ImageFields(QWidget):
         self.layer_box.currentIndexChanged.connect(self.layer_changed)
         self.spins["height_nm"].setEnabled(not keep_aspect)
         self.show_picture()
+
+    @staticmethod
+    def dial_value(rotation_deg):
+        """A dial's 0 is at its bottom and grows clockwise; at rotation 0 the top
+        of the picture points up, where the dial's 180 is."""
+        return round(180 - rotation_deg) % 360
+
+    def rotation_changed(self, rotation_deg):
+        if self.dial.value() != self.dial_value(rotation_deg):
+            self.dial.blockSignals(True)
+            self.dial.setValue(self.dial_value(rotation_deg))
+            self.dial.blockSignals(False)
 
     def values(self):
         values = dict(self.values_now, layer=self.layer_box.currentData())
@@ -1155,8 +1209,63 @@ class EditDialog(QDialog):
 
 
 # What can be added by hand, the first one being the default.
-ADDABLE = {"approach stopped": ApproachStop, "approach steps": ApproachSteps, "move": Move,
-           "annotation": Annotate, "crash": Crash, "image": Image, "arrow": Arrow}
+# Intent (2026-12-22): "make the image (default) and arrow on top of the dropdown".
+ADDABLE = {"image": Image, "arrow": Arrow, "approach stopped": ApproachStop, "approach steps": ApproachSteps,
+           "move": Move, "annotation": Annotate, "crash": Crash}
+
+
+def event_icon(kind):
+    """A small picture for each kind of event in the Add list.
+
+    Intent (2026-12-22): "add symbols for each event in the dropdown so it is
+    visually appealing"; they are the map's own symbols where it has them."""
+    picture = QPixmap(22, 22)
+    picture.fill(Qt.transparent)
+    painter = QPainter(picture)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.translate(11, 11)
+    painter.setPen(Qt.NoPen)
+    if kind is Image:  # a framed landscape
+        painter.setPen(QPen(QColor("#555555"), 1.2))
+        painter.setBrush(QColor("#d7e6f5"))
+        painter.drawRect(QRectF(-9, -7, 18, 14))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#2ca02c"))
+        painter.drawPolygon(QPolygonF([QPointF(-8, 6), QPointF(-2, -2), QPointF(3, 4), QPointF(5, 1), QPointF(8, 6)]))
+        painter.setBrush(QColor("#f0b400"))
+        painter.drawEllipse(QPointF(4, -3), 2, 2)
+    elif kind is Arrow:
+        painter.setPen(QPen(Qt.black, 2.5))
+        painter.drawLine(QPointF(-7, 7), QPointF(3, -3))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(Qt.black)
+        painter.drawPath(arrow_head(-45, 0.55).translated(8, -8))
+    elif kind is ApproachStop:  # the map's black dot
+        painter.setBrush(Qt.black)
+        painter.drawEllipse(QPointF(0, 0), 5, 5)
+    elif kind is ApproachSteps:  # steps down toward the surface
+        painter.setPen(QPen(QColor("#555555"), 2))
+        painter.drawLine(QPointF(-8, 8), QPointF(8, 8))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1f6fb4"))
+        for y in (-8, -3):
+            painter.drawPolygon(QPolygonF([QPointF(-5, y), QPointF(5, y), QPointF(0, y + 5)]))
+    elif kind is Move:  # a cross of arrows
+        painter.setBrush(QColor("#1f6fb4"))
+        for angle_deg in (0, 90, 180, 270):
+            painter.drawPath(arrow_head(angle_deg, 0.4).translated(
+                9 * math.cos(math.radians(angle_deg)), 9 * math.sin(math.radians(angle_deg))))
+        painter.setPen(QPen(QColor("#1f6fb4"), 1.5))
+        painter.drawLine(QPointF(-6, 0), QPointF(6, 0))
+        painter.drawLine(QPointF(0, -6), QPointF(0, 6))
+    elif kind is Annotate:  # the smile of a clean spot
+        painter.setBrush(QColor("#2ca02c"))
+        painter.drawPath(face_path(9, happy=True))
+    elif kind is Crash:  # the map's red star
+        painter.setBrush(QColor("#d62728"))
+        painter.drawPath(star_path(10))
+    painter.end()
+    return QIcon(picture)
 
 
 class AddEventDialog(QDialog):
@@ -1183,11 +1292,13 @@ class AddEventDialog(QDialog):
         self.place_box = QComboBox()
         self.place_box.addItems(places)
         self.kind_box = QComboBox()
-        self.kind_box.addItems(ADDABLE)
+        for name, kind_class in ADDABLE.items():
+            self.kind_box.addItem(event_icon(kind_class), name)
         if kind:
             self.kind_box.setCurrentText(kind)
-        top.addRow("where", self.place_box)
+        # Intent (2026-12-22): "add event popup should show the event above the where"
         top.addRow("event", self.kind_box)
+        top.addRow("where", self.place_box)
         layout.addLayout(top)
         self.fields_box = QGroupBox()
         self.fields_form = QFormLayout(self.fields_box)
@@ -1250,31 +1361,92 @@ class AddEventDialog(QDialog):
         return type(self.draft)(**values, after_seq=after_seq)
 
 
-class LayerList(QListWidget):
-    """The map layers, top one first, each with a tick to show it.
+class LayerTree(QTreeWidget):
+    """The map layers, top one first, each with a tick to show it; some open
+    (with the arrow before their name) to a slider for their opacity.
 
     Intent (2026-12-22): "layers can be reordered with drag and drop, similar to
-    layers in photoshop or gimp"."""
+    layers in photoshop or gimp". Later: "add some opacity to background and
+    foreground image layers. make for background 60% default. also for
+    annotations, sample. it should be a slider below that appears with > symbol
+    of the respective layer names."
 
-    def __init__(self, top_first, hidden, on_change):
-        super().__init__()
+    A layer is moved here, not by Qt, which would drop the sliders of moved rows
+    (and could make one layer the child of another); a moved slider is made anew."""
+
+    def __init__(self, top_first, hidden, opacity, on_change):
+        super().__init__(headerHidden=True)
+        self.opacity = dict(opacity)  # layer -> 0..1, for the layers that have a slider
+        self.on_change = on_change
         self.setDragDropMode(QAbstractItemView.InternalMove)
-        self.setDefaultDropAction(Qt.MoveAction)
-        self.setToolTip("Drag a layer up or down; the one on top is drawn on top. The tick shows it.")
+        self.setToolTip("Drag a layer up or down; the one on top is drawn on top.\n"
+                        "The tick shows it; the arrow opens its opacity.")
         for layer in top_first:
-            item = QListWidgetItem(layer)
+            item = QTreeWidgetItem([layer])
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
-            item.setCheckState(Qt.Unchecked if layer in hidden else Qt.Checked)
-            self.addItem(item)
+            item.setCheckState(0, Qt.Unchecked if layer in hidden else Qt.Checked)
+            if layer in self.opacity:
+                QTreeWidgetItem(item).setFlags(Qt.ItemIsEnabled)  # the row of its slider
+            self.addTopLevelItem(item)
+        self.attach_sliders()
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.model().rowsMoved.connect(lambda *_: on_change())
-        self.itemChanged.connect(lambda *_: on_change())
+        self.itemChanged.connect(lambda *_: self.on_change())
+
+    def attach_sliders(self):
+        for row in range(self.topLevelItemCount()):
+            item = self.topLevelItem(row)
+            if item.childCount():
+                self.setItemWidget(item.child(0), 0, self.slider(item.text(0)))
+
+    def slider(self, layer):
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 4, 0)
+        slider = QSlider(Qt.Horizontal, minimum=0, maximum=100, value=round(100 * self.opacity[layer]))
+        slider.setToolTip(f"Opacity of the {layer}")
+        percent = QLabel(f"{slider.value()} %")
+        percent.setFixedWidth(QFontMetrics(percent.font()).horizontalAdvance("100 %") + 4)
+
+        def changed(value):
+            self.opacity[layer] = value / 100
+            percent.setText(f"{value} %")
+            self.on_change()
+
+        slider.valueChanged.connect(changed)
+        line.addWidget(slider, stretch=1)
+        line.addWidget(percent)
+        return row
+
+    def dropEvent(self, event):
+        source = self.currentItem()
+        target = self.itemAt(event.pos())
+        if target is not None and target.parent() is not None:  # a slider row: below its layer
+            target, below = target.parent(), True
+        elif target is None:  # under the last layer
+            target, below = self.topLevelItem(self.topLevelItemCount() - 1), True
+        else:
+            below = event.pos().y() > self.visualItemRect(target).center().y()
+        # the move is made here; Qt is told nothing moved, so it removes nothing
+        event.setDropAction(Qt.IgnoreAction)
+        event.accept()
+        if source is None or source.parent() is not None or target is source:
+            return
+        expanded = source.isExpanded()
+        self.takeTopLevelItem(self.indexOfTopLevelItem(source))
+        self.insertTopLevelItem(self.indexOfTopLevelItem(target) + below, source)
+        source.setExpanded(expanded)
+        self.setCurrentItem(source)
+        if source.childCount():  # its slider went with the old row; the others stay
+            self.setItemWidget(source.child(0), 0, self.slider(source.text(0)))
+        self.doItemsLayout()  # the sliders follow their rows at once
+        self.on_change()
 
     def top_first(self):
-        return [self.item(row).text() for row in range(self.count())]
+        return [self.topLevelItem(row).text(0) for row in range(self.topLevelItemCount())]
 
     def hidden(self):
-        return [self.item(row).text() for row in range(self.count()) if self.item(row).checkState() != Qt.Checked]
+        return [item.text(0) for item in map(self.topLevelItem, range(self.topLevelItemCount()))
+                if item.checkState(0) != Qt.Checked]
 
 
 class PanelHandle(QSplitterHandle):
@@ -1558,9 +1730,11 @@ class MainWindow(QMainWindow):
         default = list(reversed(LAYERS))  # top first, as listed
         top_first = merged_layer_order(self.ui_state.get("layers", default), default)
         hidden = self.ui_state.get("hidden_layers", [])
-        self.layer_list = LayerList(top_first, hidden, self.layers_changed)
+        opacity = dict(LAYER_OPACITY, **self.ui_state.get("layer_opacity", {}))
+        self.layer_list = LayerTree(top_first, hidden, opacity, self.layers_changed)
         layers.addWidget(self.layer_list)
-        layers.addWidget(QLabel("<small>Drag to reorder; the top one is drawn on top.</small>", wordWrap=True))
+        layers.addWidget(QLabel("<small>Drag to reorder; the top one is drawn on top. ▸ opens a layer's "
+                                "opacity.</small>", wordWrap=True))
         shape_row = QFormLayout()
         shape = QComboBox()
         shape.addItems(ANNOTATION_SHAPES)
@@ -1577,11 +1751,14 @@ class MainWindow(QMainWindow):
 
     def layers_changed(self, remember=True):
         top_first, hidden = self.layer_list.top_first(), self.layer_list.hidden()
+        opacity = dict(self.layer_list.opacity)
         self.map.set_layer_order(list(reversed(top_first)))
         for layer in LAYERS:
             self.map.set_layer_visible(layer, layer not in hidden)
+            self.map.set_layer_opacity(layer, opacity.get(layer, 1.0))
+        self.view3d.set_opacity(opacity)
         if remember:
-            self.remember(layers=top_first, hidden_layers=hidden)
+            self.remember(layers=top_first, hidden_layers=hidden, layer_opacity=opacity)
 
     def set_annotation_shape(self, shape, remember=True):
         self.map.set_annotation_shape(shape)
@@ -1609,10 +1786,11 @@ class MainWindow(QMainWindow):
         self.height_label = QLabel()
         self.height_label.setToolTip("Tip height above the plane fitted through the approaches on the "
                                      "sample (see the 3D view). Coarse steps are not precise: an estimate.")
+        # Later (2026-12-22): "make ignore z flag default".
         # Intent (2026-12-21): "ignore-z: a tickable flag next to 'ON the sample': it
         # will never ask how many steps it took. it will just be like the Don't
         # know answer from the popup and we can chill."
-        self.ignore_z_box = QCheckBox("ignore z", checked=self.ui_state.get("ignore_z", False))
+        self.ignore_z_box = QCheckBox("ignore z", checked=self.ui_state.get("ignore_z", True))
         self.ignore_z_box.setToolTip("Don't ask how many steps an approach took: it is recorded as "
                                      "\"don't know\",\nand the surface is assumed as high as at the "
                                      "nearest earlier approach.\nRemembered for the next start.")
@@ -1981,6 +2159,7 @@ class MainWindow(QMainWindow):
         else:
             dialog = EditDialog(self, event, before.labels, sorted(before.move_lines), preview=self.preview,
                                 image_options=self.image_options())
+            self.place_below_middle(dialog)
             accepted = dialog.exec() == QDialog.Accepted
             self.preview(None, None)
             changes = dialog.changes()
@@ -2003,6 +2182,7 @@ class MainWindow(QMainWindow):
         places["at the end"] = (self.events[-1].seq, len(self.events))
         dialog = AddEventDialog(self, places, self.prepare_event, kind, picture,
                                 preview=self.preview, image_options=self.image_options())
+        self.place_below_middle(dialog)
         accepted = dialog.exec() == QDialog.Accepted
         self.preview(None, None)
         if accepted:
@@ -2012,6 +2192,20 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "cartographer", f"Not added: {error}")
                 return
             self.record(event)
+
+    def place_below_middle(self, dialog):
+        """Intent (2026-12-22): "make the add event popup appear slightly lower so the
+        center of the window is not obstructed. not too low though". Its top is a
+        little below the middle of the map, where a new picture or arrow appears,
+        and it stays on the screen."""
+        dialog.layout().activate()
+        size = dialog.sizeHint()
+        middle = self.map.mapToGlobal(self.map.rect().center())
+        x, y = middle.x() - size.width() // 2, middle.y() + 60
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        x = min(max(x, screen.left()), screen.right() - size.width())
+        y = min(max(y, screen.top()), screen.bottom() - size.height())
+        dialog.move(x, y)
 
     def image_options(self):
         """The aspect ratio lock of pictures: on by default, remembered."""
@@ -2039,7 +2233,7 @@ class MainWindow(QMainWindow):
         if kind is Arrow:  # pointing up at the middle of the map, a sixth of its width long
             (left, right), (bottom, top) = self.map.getViewBox().viewRange()
             return ({"x_nm": (left + right) / 2, "y_nm": (bottom + top) / 2, "angle_deg": 90.0,
-                     "length_nm": nice_length((right - left) / 6), "color": "#000000", "width_px": 2.0,
+                     "length_nm": nice_length((right - left) / 6), "color": "#000000", "width_px": 8.0,
                      "label": ""}, state.labels, [])
         if kind is Image:  # no picture yet, so no event: its values
             layer = "foreground"  # Intent (2026-12-22): "default is foreground in all cases"

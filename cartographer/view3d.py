@@ -18,6 +18,11 @@ quaternion like way. let there be three rings around the xyz crosshair that can
 be grabbed to rotate only around one axis." The view is a free rotation (a
 matrix, kept orthonormal: no angle limits, no gimbal lock) about an anchor
 point that stays put on screen. Double-click goes back to the start view.
+Follow-up (2026-12-22): "also add the image 3d viewer plane": pictures lie on
+the plane, as opaque as their layers on the map. "it says no surface yet:
+approach even though it approached more than 3 times already with ignore z
+[...] one would expect a sample even if the height is not known": then the
+sample is drawn flat, at the tip's height at those approaches.
 Follow-up: "shift grab will do rotation as now with the pivot point. when
 dragged without shift it should move without rotation."
 """
@@ -30,8 +35,9 @@ from PyQt5.QtCore import QPointF, QRectF, QSizeF, Qt
 from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PyQt5.QtWidgets import QWidget
 
-from shapes import blob, length_text, tip_path, translucent
-from timeline import label_lookup, surface_fit
+from pictures import pixmap
+from shapes import blob, image_transform, length_text, tip_path, translucent
+from timeline import Surface, label_lookup, surface_fit
 
 # azimuth from the front toward the right, and elevation: x runs nearly level, y away
 START_VIEW_deg = (20.0, 30.0)
@@ -102,6 +108,8 @@ class Scene:
     """What to draw, in nm. Points are (x, y, z)."""
     patch: list = field(default_factory=list)  # polygons on the plane: the explored area
     surface_known: bool = False
+    surface_guessed: bool = False  # no height known: drawn flat at the tip's height
+    images: list = field(default_factory=list)  # Image events, to lie on the plane
     grid: list = field(default_factory=list)  # (start, end) on the plane
     grid_step_nm: float = 0.0
     path: list = field(default_factory=list)  # (start, end, color)
@@ -121,6 +129,7 @@ class View3D(QWidget):
         super().__init__()
         self.colors = config["colors"]
         self.margin_nm = config["map"]["cloud_radius_nm"]
+        self.opacity = {}  # map layer -> 0..1, as set on the map
         self.square = config["map"]["annotation_shape"] == "square"
         self.shown = None  # the arguments of the last show_state, to show again
         self.scene = None
@@ -145,6 +154,10 @@ class View3D(QWidget):
 
     # --- what to draw --------------------------------------------------------
 
+    def set_opacity(self, opacity):
+        self.opacity = dict(opacity)
+        self.update()
+
     def set_square(self, square):
         """The explored area as a polygon (squares around the points) or rounded."""
         self.square = square
@@ -156,6 +169,10 @@ class View3D(QWidget):
         self.shown = (state, now)
         scene = Scene()
         surface = surface_fit(state.approaches)
+        on_sample = [a for a in state.approaches if a.done and a.on_sample]
+        if surface is None and on_sample:  # heights unknown (ignore z): flat, where the tip was
+            surface = Surface(0.0, 0.0, float(np.mean([a.tip_z_nm for a in on_sample])), len(on_sample), False)
+            scene.surface_guessed = True
         scene.surface_known = surface is not None
         flight_nm = state.z_nm  # without a surface, everything is drawn at the tip's height
         scene.plane = (surface.slope_x, surface.slope_y, surface.offset_nm) if surface else (0.0, 0.0, flight_nm)
@@ -195,25 +212,34 @@ class View3D(QWidget):
             scene.marks.append((lift(mark.x_nm, mark.y_nm), color))
 
         for approach in state.approaches:
-            if not approach.done or approach.z_nm is None:
+            if not approach.done:
                 continue
-            point = (approach.x_nm, approach.y_nm, approach.z_nm)
+            foot = lift(approach.x_nm, approach.y_nm)
+            point = (approach.x_nm, approach.y_nm, approach.z_nm) if approach.z_nm is not None else foot
             color = self.colors["approach_done" if approach.on_sample else "off_sample"]
-            scene.approaches.append((point, lift(approach.x_nm, approach.y_nm), color, not approach.z_assumed))
+            known = approach.z_nm is not None and not approach.z_assumed
+            scene.approaches.append((point, foot, color, known))
+
+        for image in state.images:  # each corner on the plane
+            scene.images.append(image)
 
         if now is not None:
             scene.tips.append(((now.x_nm, now.y_nm, now.z_nm), translucent(self.colors["tip"], 90)))
         apex = (state.x_nm, state.y_nm, state.z_nm)
         scene.tips.append((apex, QColor(self.colors["tip"])))
-        if surface and state.on_sample:
+        if surface and state.on_sample and not scene.surface_guessed:
             foot = lift(state.x_nm, state.y_nm)
             scene.gap = (apex, foot, length_text(apex[2] - foot[2]))
 
-        scene.info = tilt_text(surface)
+        scene.info = "heights unknown: flat" if scene.surface_guessed else tilt_text(surface)
+        self.lift = lift
         points = [p for polygon in scene.patch for p in polygon]
         points += [p for line in scene.path for p in line[:2]]
         points += [a[0] for a in scene.approaches] + [a[1] for a in scene.approaches]
         points += [tip[0] for tip in scene.tips]
+        for image in scene.images:
+            if image.layer == "foreground":  # a photo of the whole sample would always zoom out
+                points += self.image_corners(image)
         if scene.gap:
             points.append(scene.gap[1])
         scene.points = np.array(points, dtype=float)
@@ -227,6 +253,30 @@ class View3D(QWidget):
             self.z_stretch = scene.z_scale
         self.scene = scene
         self.update()
+
+    def image_corners(self, image):
+        """The picture's corners on the plane: top left, top right, bottom left."""
+        picture = pixmap(image.image)
+        transform = image_transform(image, picture.width(), picture.height())
+        corners = (QPointF(0, 0), QPointF(picture.width(), 0), QPointF(0, picture.height()))
+        return [self.lift(point.x(), point.y()) for point in map(transform.map, corners)]
+
+    def draw_images(self, painter, layer):
+        """Pictures of one layer, lying on the plane. Seen without perspective, a
+        plane turns a picture by an affine map, set by three corners."""
+        for image in self.scene.images:
+            if image.layer != layer:
+                continue
+            picture = pixmap(image.image)
+            top_left, top_right, bottom_left = self.project(self.image_corners(image))
+            across, down = top_right - top_left, bottom_left - top_left
+            painter.save()
+            painter.setOpacity(self.opacity.get(f"{layer} images", 1.0))
+            painter.setTransform(QTransform(across.x() / picture.width(), across.y() / picture.width(),
+                                            down.x() / picture.height(), down.y() / picture.height(),
+                                            top_left.x(), top_left.y()))
+            painter.drawPixmap(0, 0, picture)
+            painter.restore()
 
     # --- camera --------------------------------------------------------------
 
@@ -288,13 +338,17 @@ class View3D(QWidget):
             part = QPainterPath()
             part.addPolygon(QPolygonF(project(polygon)))
             patch = patch.united(part)
+        self.draw_images(painter, "background")
+        sample_opacity = self.opacity.get("sample", 1.0)
         if scene.surface_known:
-            painter.setPen(QPen(translucent(sample_color, 160), 1.2))
-            painter.setBrush(QBrush(translucent(sample_color, 45)))
+            style = Qt.DashLine if scene.surface_guessed else Qt.SolidLine
+            painter.setPen(QPen(translucent(sample_color, round(160 * sample_opacity)), 1.2, style))
+            painter.setBrush(QBrush(translucent(sample_color, round(70 * sample_opacity))))
         else:
             painter.setPen(QPen(QColor(self.colors["off_sample"]), 1.2, Qt.DashLine))
             painter.setBrush(Qt.NoBrush)
         painter.drawPath(patch)
+        self.draw_images(painter, "foreground")
 
         painter.save()
         painter.setClipPath(patch)
