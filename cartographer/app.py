@@ -1781,6 +1781,9 @@ class MainWindow(QMainWindow):
         # its own paste: Qt gives it the keys first.
         QShortcut(QKeySequence.Paste, self, activated=self.paste_image)
         self.tag_boxes = {}  # label id -> check box
+        # sizes in units of the font's line height, so they grow with it (e.g. on Windows
+        # at 125 or 150 % display scaling) instead of cutting things off
+        self.em = self.fontMetrics().height()
         self.offered_labels = None  # the labels the check boxes were made for
         self.build_layout(simulated)
         self.map.scene().sigMouseMoved.connect(self.show_cursor_position)
@@ -1846,8 +1849,13 @@ class MainWindow(QMainWindow):
             self.panel_actions[side] = action
         view.addSeparator()
         view.addAction("Fit the map", self.map.fit, QKeySequence("Ctrl+0"))
-        self.resize(1440, 960)
-        self.panels.setSizes([left.minimumWidth(), 1440 - left.minimumWidth() - scroll.minimumWidth(),
+        # Intent (2026-12-23): "make the window bigger on startup anyway": most of the screen
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        width_px, height_px = round(0.92 * screen.width()), round(0.92 * screen.height())
+        # (setGeometry, as self.move is the move of the walker)
+        self.setGeometry(screen.x() + (screen.width() - width_px) // 2, screen.y() + (screen.height() - height_px) // 2,
+                         width_px, height_px)
+        self.panels.setSizes([left.minimumWidth(), self.width() - left.minimumWidth() - scroll.minimumWidth(),
                               scroll.minimumWidth()])
         for side in ("left", "right"):
             if not self.ui_state.get(f"{side}_panel", True):
@@ -1882,7 +1890,7 @@ class MainWindow(QMainWindow):
         layers.addLayout(shape_row)
         layers.addWidget(QPushButton("Fit the map", clicked=self.map.fit))
         column.addWidget(layers_box, stretch=1)  # the list takes the height, so every layer shows
-        panel.setFixedWidth(270)
+        panel.setFixedWidth(round(11.5 * self.em))
         self.layers_changed(remember=False)
         self.set_annotation_shape(shape.currentText(), remember=False)
         return panel
@@ -1953,25 +1961,30 @@ class MainWindow(QMainWindow):
         grid = QGridLayout()
         grid.setSpacing(3)
         self.move_buttons = {}
-        # a cross for x/y as on the map, a column for z
+        # Intent (2026-12-23): the buttons "seem longer in height than width, it does not
+        # look 4 fold symmetric (cross)". Square, sized by the font (which Windows scales
+        # with the display), and the middle of the cross exactly as big as a button.
+        side_px = round(1.85 * self.em)
         for direction, arrow, row, col, tip in (
                 ("y+", "↑", 0, 1, "y+"), ("x-", "←", 1, 0, "x−"), ("x+", "→", 1, 2, "x+"), ("y-", "↓", 2, 1, "y−"),
                 ("z+", "↑", 0, 4, "z+: retract, away from the sample"), ("z-", "↓", 2, 4, "z−: toward the sample")):
             button = QPushButton(arrow, clicked=lambda _, d=direction: self.start_move(d))
-            button.setFixedSize(42, 38)
-            button.setStyleSheet("font-size: 17pt;")
+            button.setFixedSize(side_px, side_px)
+            button.setStyleSheet(f"font-size: {round(0.95 * self.em)}px; padding: 0px;")
             button.setToolTip(tip)
             grid.addWidget(button, row, col)
             self.move_buttons[direction] = button
-        grid.addWidget(QLabel("x, y", alignment=Qt.AlignCenter), 1, 1)
-        grid.addWidget(QLabel("z", alignment=Qt.AlignCenter), 1, 4)
-        grid.setColumnMinimumWidth(3, 10)
+        for text, col in (("x, y", 1), ("z", 4)):
+            middle = QLabel(text, alignment=Qt.AlignCenter)
+            middle.setFixedSize(side_px, side_px)
+            grid.addWidget(middle, 1, col)
+        grid.setColumnMinimumWidth(3, round(0.5 * self.em))
         layout.addLayout(grid)
         column = QVBoxLayout()
         self.nsteps_spin = QSpinBox(minimum=1, maximum=NSTEPS_MAX, value=self.config["defaults"]["nsteps"],
                                     suffix=" steps")
         self.nsteps_spin.setToolTip("Steps of the next move")
-        self.nsteps_spin.setMinimumWidth(100)  # room for 4 digits, not for its widest value
+        self.nsteps_spin.setMinimumWidth(round(4.5 * self.em))  # room for 4 digits, not for its widest value
         column.addWidget(self.nsteps_spin)
         self.stop_button = QPushButton("STOP", clicked=self.stop)
         self.stop_button.setToolTip("Stops the move, the way back and the approach (Esc)")
@@ -1985,7 +1998,7 @@ class MainWindow(QMainWindow):
         box = QGroupBox("Auto approach")
         layout = QHBoxLayout(box)
         self.approach_button = QPushButton("Start approach", clicked=self.start_approach)
-        self.approach_button.setFixedWidth(180)
+        self.approach_button.setFixedWidth(round(7.5 * self.em))
         self.approach_button.setMinimumHeight(36)
         layout.addWidget(self.approach_button)
         layout.addStretch()
@@ -2228,12 +2241,24 @@ class MainWindow(QMainWindow):
             self.tags_grid.addWidget(box, k // 3, k % 3)
             self.tag_boxes[label.id] = box
         self.offered_labels = offered
-        # the controls panel keeps one width, what they need, so nothing is cut off
+        self.fit_controls_width()
+
+    def fit_controls_width(self):
+        """The controls panel keeps one width: what the controls need, and some room.
+
+        Intent (2026-12-23): "the right panel on windows machine is cut off to the
+        right side. make it somewhat wider." Measured again once the window shows,
+        when the fonts and style of this computer have been applied."""
         self.controls.adjustSize()
         # (the least they need: wrapped texts would ask for more than that)
-        needed_px = self.controls.minimumSizeHint().width() + self.controls_scroll.verticalScrollBar().sizeHint().width()
+        needed_px = (self.controls.minimumSizeHint().width() + self.controls_scroll.verticalScrollBar().sizeHint().width()
+                     + 2 * self.controls_scroll.frameWidth() + round(2 * self.em))
         self.right_panel.setMinimumWidth(max(self.right_panel.minimumWidth(), needed_px))
         self.right_panel.setMaximumWidth(self.right_panel.minimumWidth())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self.fit_controls_width)
 
     def selected_event(self):
         """The last event of the point being viewed, or None at the very start."""
