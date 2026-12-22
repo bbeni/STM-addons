@@ -23,7 +23,7 @@ import numpy as np
 
 from history import (
     DELETABLE, INSERTABLE, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    FIXED_FIELDS, Arrow, Delete, Edit, Image, Label, Labels, Move, MoveStop, NSTEPS_MAX, Sample, SessionStart, default_labels,
+    FIXED_FIELDS, Arrow, Calibration, Delete, Edit, Image, Label, Labels, Move, MoveStop, NSTEPS_MAX, Sample, SessionStart, default_labels,
 )
 
 # direction -> (axis, sign)
@@ -69,6 +69,20 @@ class Mark:
     note: str
 
 
+class Placed:
+    """An event where it is on the map: a picture or arrow at its offset from
+    the tip, a calibration where the tip was. Its other fields are the event's."""
+
+    def __init__(self, event, x_nm, y_nm):
+        self.event, self.x_nm, self.y_nm = event, x_nm, y_nm
+
+    def __getattr__(self, name):  # only called for what Placed itself does not have
+        return getattr(self.event, name)
+
+    def __eq__(self, other):
+        return isinstance(other, Placed) and (self.event, self.x_nm, self.y_nm) == (other.event, other.x_nm, other.y_nm)
+
+
 @dataclass
 class CrashLine:
     """A crash somewhere along the line of one x/y move."""
@@ -87,7 +101,8 @@ class State:
     x_nm: float = 0.0
     y_nm: float = 0.0
     z_nm: float = 0.0
-    step_nm: dict = None  # calibration of the current session
+    step_nm: dict = None  # nm per step: of the last calibration, or of the session before any
+    calibrated: bool = False  # a calibration event was replayed: session starts no longer count
     on_sample: bool = True  # a history starts on the sample
     approaching: bool = False
     visits: list = field(default_factory=list)
@@ -98,8 +113,9 @@ class State:
     move_lines: dict = field(default_factory=dict)
     last_move: Move = None
     labels: list = field(default_factory=default_labels)
-    images: list = field(default_factory=list)  # Image events, in the order they were placed
-    arrows: list = field(default_factory=list)  # Arrow events
+    images: list = field(default_factory=list)  # Placed Image events, in the order they were placed
+    arrows: list = field(default_factory=list)  # Placed Arrow events
+    calibrations: list = field(default_factory=list)  # Placed Calibration events: where the tip was
 
     @property
     def xy_nm(self):
@@ -157,7 +173,8 @@ def apply(state, event):
             state.sample_description = event.description
 
         case SessionStart():
-            state.step_nm = dict(event.step_nm)
+            if not state.calibrated:  # the config's calibration, until the history has its own
+                state.step_nm = dict(event.step_nm)
             if not state.visits:
                 state.visits.append(Visit(event.seq, state.x_nm, state.y_nm, state.on_sample))
 
@@ -228,11 +245,16 @@ def apply(state, event):
         case Labels():
             state.labels = [replace(label) for label in event.labels]
 
+        case Calibration():
+            state.step_nm = dict(event.step_nm)
+            state.calibrated = True
+            state.calibrations.append(Placed(event, state.x_nm, state.y_nm))
+
         case Image():
-            state.images.append(event)
+            state.images.append(Placed(event, state.x_nm + event.dx_nm, state.y_nm + event.dy_nm))
 
         case Arrow():
-            state.arrows.append(event)
+            state.arrows.append(Placed(event, state.x_nm + event.dx_nm, state.y_nm + event.dy_nm))
 
         case _:
             raise ValueError(f"cannot replay event {event!r}")

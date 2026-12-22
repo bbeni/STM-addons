@@ -92,6 +92,17 @@ def image_transform(image, width_px, height_px):
             .translate(-width_px / 2, -height_px / 2))
 
 
+def ruler_path(length_px=24.0, height_px=9.0):
+    """A ruler with tick marks, centred at (0, 0): the symbol of a walker calibration."""
+    body = QPainterPath()
+    body.addRoundedRect(QRectF(-length_px / 2, -height_px / 2, length_px, height_px), 1.5, 1.5)
+    ticks = QPainterPath()
+    for k in range(1, 6):
+        tick_px = height_px * (0.6 if k == 3 else 0.38)
+        ticks.addRect(QRectF(-length_px / 2 + k * length_px / 6 - 0.7, -height_px / 2, 1.4, tick_px))
+    return body.subtracted(ticks)
+
+
 def convex_hull(points):
     points = sorted(set(points))
     if len(points) <= 2:

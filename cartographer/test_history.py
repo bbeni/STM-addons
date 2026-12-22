@@ -111,7 +111,9 @@ class UpgradeTest(TempDirTest):
         header = {"format": "cartographer-history", "version": version, "created": "2026-10-06T18:12:10+02:00"}
         self.path.write_text(json.dumps(header) + "\n" + events, encoding="utf-8")
 
-    def test_opening_upgrades_the_header_only(self):
+    def test_opening_upgrades_keeping_every_event(self):
+        """The events stay as they were; version 8 adds a calibration after the
+        first session start."""
         self.write(2)
         HistoryFile(self.path)
         header, *events = self.path.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -119,7 +121,10 @@ class UpgradeTest(TempDirTest):
         self.assertEqual(header["version"], FORMAT_VERSION)
         self.assertEqual(header["created"], "2026-10-06T18:12:10+02:00")
         self.assertEqual([(u["from"], u["to"]) for u in header["upgrades"]], [(2, FORMAT_VERSION)])
-        self.assertEqual("".join(events), V2_EVENTS)
+        self.assertEqual("".join(events[:-1]), V2_EVENTS)
+        calibration = json.loads(events[-1])
+        self.assertEqual((calibration["type"], calibration["seq"], calibration["after_seq"]), ("calibration", 3, 1))
+        self.assertEqual(calibration["step_nm"]["x+"], 1.0)
 
     def test_version_3_upgrades(self):
         self.write(3)
@@ -160,8 +165,9 @@ class UpgradeTest(TempDirTest):
         self.assertNotIn("on_sample", [line.get("type") for line in lines])
         self.assertEqual({line["seq"]: line["on_sample"] for line in lines if line.get("type") == "approach_stop"},
                          {4: True, 9: False})
-        self.assertEqual([e.seq for e in arrange(history.events)], [0, 1, 2, 3, 4, 5, 7, 13, 8, 9, 10])
-        self.assertEqual(history.events[-1].after_seq, 7)  # followed the event before the one taken out
+        self.assertEqual([e.seq for e in arrange(history.events)], [0, 1, 14, 2, 3, 4, 5, 7, 13, 8, 9, 10])
+        annotation = next(e for e in history.events if e.seq == 13)
+        self.assertEqual(annotation.after_seq, 7)  # followed the event before the one taken out
 
         backup = self.path.with_name(self.path.name + ".v3-backup")
         self.assertEqual(lines[0]["upgrades"][0]["backup"], backup.name)
@@ -187,10 +193,10 @@ class UpgradeTest(TempDirTest):
         history = HistoryFile(self.path)
         self.assertEqual([(e.seq, e.on_sample) for e in history.events if isinstance(e, ApproachStop)],
                          [(3, False), (6, True)])
-        self.assertEqual([e.seq for e in history.events], [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual([e.seq for e in history.events], [0, 1, 2, 3, 4, 5, 6, 9])  # 9: the calibration
 
     def test_upgrade_without_changes_keeps_no_backup(self):
-        self.write(2)
+        self.write(2, '{"seq": 0, "time": "t", "type": "sample", "name": "Au(111)", "description": ""}\n')
         HistoryFile(self.path)
         self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.path])
 
@@ -207,29 +213,71 @@ class UpgradeTest(TempDirTest):
             '{"seq": 8, "time": "t", "type": "delete", "target_seq": 4}',
         )
         history = HistoryFile(self.path)
-        self.assertEqual([e.seq for e in arrange(history.events)], [0, 1, 2, 3, 7, 6])
+        self.assertEqual([e.seq for e in arrange(history.events)], [0, 1, 9, 2, 3, 7, 6])
 
     def test_seqs_continue_after_a_gap(self):
         self.old_file(3, '{"seq": 2, "time": "t", "type": "on_sample", "on_sample": false}')
-        history = HistoryFile(self.path)
-        self.assertEqual(history.append(move("x+", 1)).seq, 3)
-        self.assertEqual([e.seq for e in read_history(self.path)], [0, 1, 3])
+        history = HistoryFile(self.path)  # 2 goes, the calibration added is 3
+        self.assertEqual(history.append(move("x+", 1)).seq, 4)
+        self.assertEqual([e.seq for e in read_history(self.path)], [0, 1, 3, 4])
 
-    def test_version_5_upgrades_by_header(self):
+    def test_version_5_keeps_its_events(self):
         self.old_file(5, '{"seq": 2, "time": "t", "type": "approach_stop", "on_sample": false}')
         before = self.path.read_text().splitlines()
         HistoryFile(self.path)
         after = self.path.read_text().splitlines()
-        self.assertEqual(after[1:], before[1:])
-        self.assertEqual(json.loads(after[0])["upgrades"], [{"from": 5, "to": FORMAT_VERSION,
-                                                            "time": json.loads(after[0])["upgrades"][0]["time"]}])
-        self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.path])
+        self.assertEqual(after[1:-1], before[1:])
+        note = json.loads(after[0])["upgrades"][0]
+        self.assertEqual((note["from"], note["calibrations_added"]), (5, [3]))
+
+    def test_version_7_pictures_and_arrows_go_relative(self):
+        """Intent (2026-12-22): pictures and arrows take "a position relative to the
+        last tip position so it updates with the calibration". Converted, they stay
+        where they were; a second session with another calibration gets its own."""
+        from history import Calibration
+        image = ('{"seq": 4, "time": "t", "type": "image", "name": "a", "image": "%s", "image_format": "png", '
+                 '"layer": "foreground", "x_nm": 1200.0, "y_nm": 50.0, "width_nm": 100.0, "height_nm": 100.0, '
+                 '"rotation_deg": 0.0}' % self.picture())
+        self.old_file(
+            7,
+            '{"seq": 2, "time": "t", "type": "move", "direction": "x+", "nsteps": 10, "amplitude_V": 1.0, "frequency_Hz": 1.0}',
+            '{"seq": 3, "time": "t", "type": "session_start", "step_nm": {"x+": 50.0, "x-": 50.0, "y+": 50.0, "y-": 50.0, "z+": 50.0, "z-": 50.0}, "simulated": true}',
+            image,
+            '{"seq": 5, "time": "t", "type": "move", "direction": "x+", "nsteps": 10, "amplitude_V": 1.0, "frequency_Hz": 1.0}',
+            '{"seq": 6, "time": "t", "type": "arrow", "after_seq": 2, "x_nm": 900.0, "y_nm": 0.0, "angle_deg": 90.0, '
+            '"length_nm": 300.0, "color": "#000000", "width_px": 8.0, "label": ""}',
+            '{"seq": 7, "time": "t", "type": "edit", "target_seq": 4, "changes": {"x_nm": 1300.0}}',
+        )
+        history = HistoryFile(self.path)
+        calibrations = [e for e in history.events if isinstance(e, Calibration)]
+        self.assertEqual([(c.after_seq, c.step_nm["x+"]) for c in calibrations], [(1, 100.0), (3, 50.0)])
+        state = replay(arrange(history.events))
+        self.assertEqual(state.xy_nm, (1500.0, 0.0))  # 10 steps of 100 nm, then 10 of 50 nm
+        image, = state.images
+        arrow, = state.arrows
+        self.assertEqual((image.x_nm, image.y_nm, image.dx_nm), (1300.0, 50.0, 300.0))  # edited, from x = 1000
+        self.assertEqual((arrow.x_nm, arrow.dx_nm), (900.0, -100.0))
+
+    def picture(self):
+        from pictures import from_file
+        return from_file(picture_file(self.tmp.name, "p.png", 4, 4))[1]
+
+    def test_upgrade_refused_if_anything_moved(self):
+        import migration
+        events = [{"seq": 0, "time": "t", "type": "session_start",
+                   "step_nm": {d: 1.0 for d in ("x+", "x-", "y+", "y-", "z+", "z-")}, "simulated": True},
+                  {"seq": 1, "time": "t", "type": "arrow", "x_nm": 5.0, "y_nm": 0.0, "angle_deg": 90.0,
+                   "length_nm": 1.0, "color": "#000000", "width_px": 1.0, "label": ""}]
+        moved = [events[0], {**events[1], "x_nm": 6.0}]
+        converted, _ = migration.place_relative(moved, 2)
+        with self.assertRaisesRegex(HistoryError, "move on the map"):
+            migration.check_places(events, converted)
 
     def test_version_1_upgrades_and_continues(self):
         self.write(1)
         history = HistoryFile(self.path)
         history.append(move("x+", 3))
-        self.assertEqual(len(read_history(self.path)), 4)
+        self.assertEqual(len(read_history(self.path)), 5)  # with the calibration added
         self.assertEqual(json.loads(self.path.read_text().splitlines()[0])["upgrades"][0]["from"], 1)
 
     def test_old_files_have_the_default_labels(self):
@@ -270,6 +318,8 @@ class ReadmeTest(TempDirTest):
         self.assertEqual(state.marks[0].tags, ["clean"])
         self.assertEqual([(a.seq, a.on_sample) for a in state.approaches], [(3, True), (18, True), (10, False)])
         self.assertEqual(state.crashes, [])
+        arrow, = state.arrows  # 200 nm above where the tip ended: x+ 10 steps, x- 3 steps
+        self.assertEqual((arrow.x_nm, arrow.y_nm, arrow.label), (1000.0 - 360.0, 200.0, "step edge"))
 
 
 class LabelsTest(TempDirTest):
@@ -517,7 +567,7 @@ class ImageTest(TempDirTest):
         from pictures import from_file
         name, data, image_format = from_file(picture_file(self.tmp.name, "scan.png", 16, 16))
         values = dict(name=name, image=data, image_format=image_format, layer="foreground",
-                      x_nm=100.0, y_nm=-50.0, width_nm=100.0, height_nm=100.0, rotation_deg=30.0)
+                      dx_nm=100.0, dy_nm=-50.0, width_nm=100.0, height_nm=100.0, rotation_deg=30.0)
         return Image(**dict(values, **changes))
 
     def test_round_trip(self):
@@ -531,12 +581,13 @@ class ImageTest(TempDirTest):
                 self.image(**changes)
 
     def test_in_the_state_and_editable(self):
-        events = [SessionStart(step_nm=STEP_NM, seq=0), self.image(seq=1)]
-        self.assertEqual(replay(events).images[0].x_nm, 100.0)
-        events.append(Edit(target_seq=1, changes={"x_nm": 300.0, "rotation_deg": -10.0}, seq=2))
+        events = [SessionStart(step_nm=STEP_NM, seq=0), move("x+", 10), self.image(seq=2)]
+        events[1].seq = 1
+        self.assertEqual(replay(events).images[0].x_nm, 1000.0 + 100.0)  # from the tip
+        events.append(Edit(target_seq=2, changes={"dx_nm": 300.0, "rotation_deg": -10.0}, seq=3))
         image, = replay(arrange(events)).images
-        self.assertEqual((image.x_nm, image.rotation_deg), (300.0, -10.0))
-        events.append(Delete(target_seq=1, seq=3))
+        self.assertEqual((image.x_nm, image.rotation_deg), (1300.0, -10.0))
+        events.append(Delete(target_seq=2, seq=4))
         self.assertEqual(replay(arrange(events)).images, [])
 
     def test_added_by_hand_in_the_past(self):
@@ -558,19 +609,64 @@ class ImageTest(TempDirTest):
             from_file(not_a_picture)
 
 
+class CalibrationTest(unittest.TestCase):
+    """Intent (2026-12-22): "after a calibration every walk distance is known, so
+    events after it that involve steps from stepper motors scale accordingly"."""
+
+    def replay(self, *events):
+        for seq, event in enumerate(events):
+            event.seq = seq
+        return replay(arrange(list(events)))
+
+    def test_moves_after_it_use_it(self):
+        from history import Calibration
+        state = self.replay(SessionStart(step_nm=STEP_NM), move("x+", 10),
+                            Calibration(step_nm=dict(STEP_NM, **{"x+": 10.0})), move("x+", 10))
+        self.assertEqual(state.x_nm, 1000 + 100)
+        self.assertEqual(state.calibrations[0].x_nm, 1000)  # where the tip was
+
+    def test_a_later_session_does_not_undo_it(self):
+        from history import Calibration
+        state = self.replay(SessionStart(step_nm=STEP_NM), Calibration(step_nm=dict(STEP_NM, **{"x+": 10.0})),
+                            SessionStart(step_nm=STEP_NM), move("x+", 10))
+        self.assertEqual(state.x_nm, 100)
+
+    def test_pictures_follow_the_tip(self):
+        from history import Calibration
+        image = ImageTest.image(self_image_test())
+        image.dx_nm = 0.0
+        events = [SessionStart(step_nm=STEP_NM), Calibration(step_nm=STEP_NM), move("x+", 10), image]
+        self.assertEqual(self.replay(*events).images[0].x_nm, 1000)
+        events.append(Edit(target_seq=1, changes={"step_nm": dict(STEP_NM, **{"x+": 50.0})}))
+        self.assertEqual(self.replay(*events).images[0].x_nm, 500)
+
+    def test_checked(self):
+        from history import Calibration
+        with self.assertRaises(ValueError):
+            Calibration(step_nm={"x+": 1.0})
+        with self.assertRaises(ValueError):
+            Calibration(step_nm=dict(STEP_NM, **{"z-": 0.0}))
+
+
+def self_image_test():
+    test = ImageTest()
+    test.tmp = tempfile.TemporaryDirectory()
+    return test
+
+
 class ArrowTest(TempDirTest):
     """Intent (2026-12-22): "arrow that has angle, length, color, thickness, and a
     label that can be set. default color black, no annotation, pointing towards
     top of screen", in the history like any remark."""
 
     def test_defaults(self):
-        arrow = Arrow(x_nm=1.0, y_nm=2.0)
+        arrow = Arrow(dx_nm=1.0, dy_nm=2.0)
         self.assertEqual((arrow.angle_deg, arrow.color, arrow.label), (90.0, "#000000", ""))
 
     def test_round_trip_state_edit_delete(self):
         history = HistoryFile(self.path)
         history.append(SessionStart(step_nm=STEP_NM))
-        history.append(Arrow(x_nm=10.0, y_nm=20.0, length_nm=300.0, color="#d62728", width_px=3.0, label="step edge"))
+        history.append(Arrow(dx_nm=10.0, dy_nm=20.0, length_nm=300.0, color="#d62728", width_px=3.0, label="step edge"))
         self.assertEqual(read_history(self.path), history.events)
         history.append(Edit(target_seq=1, changes={"angle_deg": 45.0}))
         arrow, = replay(arrange(history.events)).arrows
@@ -581,7 +677,7 @@ class ArrowTest(TempDirTest):
     def test_checked(self):
         for changes in ({"length_nm": 0.0}, {"width_px": -1.0}):
             with self.assertRaises(ValueError):
-                Arrow(x_nm=0.0, y_nm=0.0, **changes)
+                Arrow(dx_nm=0.0, dy_nm=0.0, **changes)
 
     def test_head_tip_at_the_point(self):
         from shapes import arrow_head
@@ -591,7 +687,7 @@ class ArrowTest(TempDirTest):
         self.assertGreater(bounds.bottom(), 30)
 
     def test_default_thickness(self):
-        self.assertEqual(Arrow(x_nm=0.0, y_nm=0.0).width_px, 8.0)
+        self.assertEqual(Arrow(dx_nm=0.0, dy_nm=0.0).width_px, 8.0)
 
     def test_default_length_is_round(self):
         from app import nice_length

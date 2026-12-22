@@ -15,15 +15,25 @@ they skip the numbers taken out. Before the file is replaced, the result is
 checked, and the original is kept next to it as <name>.v4-backup.
 
 Works on the JSON objects, so it does not depend on today's event classes.
-Versions 6 and 7 only added image and arrow: from version 5 on, a file is
-upgraded by its header alone.
+Versions 6 and 7 only added image and arrow.
+
+Version 8 (prompt, 2026-12-22): "inject the default calibration upon migration
+at the beginning of history somewhere where it makes sense", and pictures and
+arrows go "relative to the last tip position". A calibration is inserted right
+after the first session start, with its step lengths; also after any later
+session start that changed them, since a session start no longer counts once
+there is a calibration. Pictures and arrows get their offset from where the tip
+was at their place in the timeline. Both are checked: every position stays.
 """
 
 import json
+import math
 import shutil
 
 from history import FORMAT_VERSION, HistoryError, event_from_dict, now, read_header, write_whole
-from timeline import arrange, replay
+from timeline import State, apply, arrange, replay
+
+PLACED = ("image", "arrow")  # types placed relative to the tip since version 8
 
 
 def arranged(events):
@@ -130,6 +140,76 @@ def migrate(events):
     return migrated, removed
 
 
+def tips_and_places(timeline):
+    """Where the tip is after each event of a timeline of event dicts, and where
+    each picture or arrow is on the map (version 7: x_nm, y_nm), by seq."""
+    state, tips, places = State(), {}, {}
+    for event in timeline:
+        if event["type"] in PLACED:  # they do not move the tip; the classes of today would not read them
+            places[event["seq"]] = (event["x_nm"], event["y_nm"])
+            tips[event["seq"]] = state.xy_nm
+        else:
+            apply(state, event_from_dict(event))
+            tips[event["seq"]] = state.xy_nm
+    return tips, places
+
+
+def place_relative(events, next_seq):
+    """Version 8 events from those of version 5 to 7: calibrations put in after
+    session starts, pictures and arrows placed relative to the tip. Returns the
+    events and the seqs of the calibrations put in."""
+    timeline = arranged(events)
+    tips, _ = tips_and_places(timeline)
+
+    def tip_before(seq):  # where the tip was when it came: the event before it in the timeline
+        seqs = [event["seq"] for event in timeline]
+        index = seqs.index(seq) if seq in seqs else 0
+        return tips[seqs[index - 1]] if index else (0.0, 0.0)
+
+    converted = []
+    for event in events:
+        event = dict(event)
+        if event["type"] in PLACED:
+            tip = tip_before(event["seq"])
+            event["dx_nm"], event["dy_nm"] = event.pop("x_nm") - tip[0], event.pop("y_nm") - tip[1]
+            event = {key: event[key] for key in ["seq", "time", "type", "after_seq", "name", "image", "image_format",
+                                                  "layer", "dx_nm", "dy_nm"] if key in event} | event
+        elif event["type"] == "edit" and {"x_nm", "y_nm"} & set(event["changes"]):
+            tip = tip_before(event["target_seq"])
+            changes = dict(event["changes"])
+            for axis, index in (("x", 0), ("y", 1)):
+                if f"{axis}_nm" in changes:
+                    changes[f"d{axis}_nm"] = changes.pop(f"{axis}_nm") - tip[index]
+            event["changes"] = changes
+        converted.append(event)
+
+    injected, step_nm = [], None
+    for event in timeline:
+        if event["type"] == "session_start" and event["step_nm"] != step_nm:
+            step_nm = event["step_nm"]
+            converted.append({"seq": next_seq, "time": now(), "type": "calibration",
+                              "after_seq": event["seq"], "step_nm": dict(step_nm)})
+            injected.append(next_seq)
+            next_seq += 1
+    return converted, injected
+
+
+def check_places(old_events, new_events):
+    """Every event leaves the tip where it did, and every picture and arrow is
+    where it was."""
+    old_tips, old_places = tips_and_places(arranged(old_events))
+    state = State()
+    for event in arrange([event_from_dict(event) for event in new_events]):
+        apply(state, event)
+        if event.seq in old_tips and not all(map(math.isclose, state.xy_nm, old_tips[event.seq])):
+            raise HistoryError(f"seq {event.seq} would leave the tip elsewhere")
+    for placed in state.images + state.arrows:
+        old = old_places.get(placed.seq)
+        if old is None or not (math.isclose(placed.x_nm, old[0], abs_tol=1e-6)
+                               and math.isclose(placed.y_nm, old[1], abs_tol=1e-6)):
+            raise HistoryError(f"seq {placed.seq} would move on the map")
+
+
 def upgrade(path):
     """Bring an older history file to the current version, in place. Returns
     the backup of the original, or None if nothing but the header changed."""
@@ -140,6 +220,13 @@ def upgrade(path):
     try:
         events = [json.loads(line) for line in lines[1:] if line.strip()]
         migrated, removed = migrate(events) if version < 5 else (events, set())
+        injected = []
+        if version < 8:
+            taken = [event["seq"] for event in events] + list(removed)
+            taken += [seq for note in header.get("upgrades", []) for seq in note.get("removed", [])]
+            before = migrated
+            migrated, injected = place_relative(migrated, max(taken, default=-1) + 1)
+            check_places(before, migrated)
         state = replay(arrange([event_from_dict(event) for event in migrated]))
         if version < 5:
             flags, _ = approach_flags(arranged(events))
@@ -159,6 +246,8 @@ def upgrade(path):
     note = {"from": version, "to": FORMAT_VERSION, "time": now()}
     if removed:
         note["removed"] = sorted(removed)
+    if injected:
+        note["calibrations_added"] = injected
     if backup:
         note["backup"] = backup.name
     header["version"] = FORMAT_VERSION

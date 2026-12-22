@@ -220,8 +220,8 @@ class View3D(QWidget):
             known = approach.z_nm is not None and not approach.z_assumed
             scene.approaches.append((point, foot, color, known))
 
-        for image in state.images:  # each corner on the plane
-            scene.images.append(image)
+        # Intent (2026-12-22): "in the 3d viewer dont show background images for now"
+        scene.images = [image for image in state.images if image.layer == "foreground"]
 
         if now is not None:
             scene.tips.append(((now.x_nm, now.y_nm, now.z_nm), translucent(self.colors["tip"], 90)))
@@ -338,7 +338,6 @@ class View3D(QWidget):
             part = QPainterPath()
             part.addPolygon(QPolygonF(project(polygon)))
             patch = patch.united(part)
-        self.draw_images(painter, "background")
         sample_opacity = self.opacity.get("sample", 1.0)
         if scene.surface_known:
             style = Qt.DashLine if scene.surface_guessed else Qt.SolidLine

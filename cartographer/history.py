@@ -51,6 +51,14 @@ itself is in the event (base64), so the file alone still holds everything.
 Version 7 (prompt, 2026-12-22): "arrow that has angle, length, color, thickness,
 and a label that can be set. default color black, no annotation, pointing
 towards top of screen."
+
+Version 8 (prompt, 2026-12-22): "add another event called walker calibration
+[...] after a calibration every walk distance is known, so events after it that
+involve steps from stepper motors scale accordingly." A `calibration` sets the
+nm per step from its place in the timeline on; session_start's only counts until
+the history has one. "refactor adding image so it takes a position relative to
+the last tip position so it updates with the calibration. same for arrow":
+image and arrow keep dx_nm, dy_nm from the tip instead of x_nm, y_nm.
 """
 
 import json
@@ -60,12 +68,13 @@ from datetime import datetime
 from pathlib import Path
 
 FORMAT_NAME = "cartographer-history"
-FORMAT_VERSION = 7
+FORMAT_VERSION = 8
 # Versions 1 to 4 each only added to the one before (1 lacks delete and
 # after_seq, 2 labels, 3 edit and the on_sample of approach_start). Version 5
 # moves on_sample onto approach_stop; migration.py converts older files.
-# Versions 6 and 7 only add image and arrow.
-READABLE_VERSIONS = (1, 2, 3, 4, 5, 6, 7)
+# Versions 6 and 7 only add image and arrow. Version 8 adds calibration and
+# places pictures and arrows relative to the tip; migration.py converts.
+READABLE_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)
 IMAGE_LAYERS = ("foreground", "background")
 
 DIRECTIONS = ("x+", "x-", "y+", "y-", "z+", "z-")
@@ -109,8 +118,8 @@ class Sample(Event):
 
 @dataclass
 class SessionStart(Event):
-    """The program was started. Carries the calibration in use, so the history
-    never depends on the config file as it is today."""
+    """The program was started, with the calibration of the config file then.
+    It is used only until the history has a calibration event."""
 
     type = "session_start"
     step_nm: dict  # nm per step for each of DIRECTIONS
@@ -238,19 +247,34 @@ class Labels(Event):
 
 
 @dataclass
+class Calibration(Event):
+    """How far the walker goes per step in each direction, from here on.
+
+    Intent (2026-12-22): "add another event called walker calibration"."""
+
+    type = "calibration"
+    step_nm: dict  # nm per step for each of DIRECTIONS
+
+    def __post_init__(self):
+        if sorted(self.step_nm) != sorted(DIRECTIONS) or any(v <= 0 for v in self.step_nm.values()):
+            raise ValueError(f"a calibration needs a positive step length for each of {DIRECTIONS}")
+
+
+@dataclass
 class Image(Event):
     """A picture on the map, e.g. an STM scan (foreground) or a photo of the
-    sample (background): centred at x_nm, y_nm, width_nm by height_nm, turned
-    by rotation_deg counterclockwise about its centre. image holds the file's
-    bytes in base64, image_format says which (png or jpeg)."""
+    sample (background): centred dx_nm, dy_nm from where the tip is at this
+    point of the timeline, width_nm by height_nm, turned by rotation_deg
+    counterclockwise about its centre. image holds the file's bytes in base64,
+    image_format says which (png or jpeg)."""
 
     type = "image"
     name: str
     image: str
     image_format: str
     layer: str
-    x_nm: float
-    y_nm: float
+    dx_nm: float
+    dy_nm: float
     width_nm: float
     height_nm: float
     rotation_deg: float = 0.0
@@ -266,13 +290,14 @@ class Image(Event):
 
 @dataclass
 class Arrow(Event):
-    """An arrow on the map pointing at x_nm, y_nm, from length_nm away, in the
-    direction angle_deg (counterclockwise from x+: 90 points up). width_px is
-    its thickness on screen; label is written at its tail."""
+    """An arrow on the map pointing at dx_nm, dy_nm from where the tip is at
+    this point of the timeline, from length_nm away, in the direction angle_deg
+    (counterclockwise from x+: 90 points up). width_px is its thickness on
+    screen; label is written at its tail."""
 
     type = "arrow"
-    x_nm: float
-    y_nm: float
+    dx_nm: float
+    dy_nm: float
     angle_deg: float = 90.0
     length_nm: float = 500.0
     color: str = "#000000"
@@ -306,14 +331,14 @@ class Delete(Event):
 
 EVENT_TYPES = {cls.type: cls for cls in (
     Sample, SessionStart, Move, MoveStop, ApproachStart, ApproachStop,
-    ApproachSteps, Annotate, Crash, Labels, Image, Arrow, Edit, Delete,
+    ApproachSteps, Annotate, Crash, Labels, Image, Arrow, Calibration, Edit, Delete,
 )}
 
 # Remarks can be deleted. What the motors did cannot, as recorded; but events
 # added by hand (they have after_seq) can be deleted again, whatever they are.
-DELETABLE = (Annotate, Crash, ApproachSteps, Image, Arrow)
+DELETABLE = (Annotate, Crash, ApproachSteps, Image, Arrow, Calibration)
 # Intent (2026-12-21): "add event feature to manually modify timeline".
-INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps, Image, Arrow)
+INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps, Image, Arrow, Calibration)
 # Every event of the timeline can be edited, but not when or where it happened.
 FIXED_FIELDS = ("seq", "time", "after_seq")
 

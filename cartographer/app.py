@@ -53,12 +53,12 @@ from backend import NanonisError
 from config import ANNOTATION_SHAPES, UI_STATE_PATH, load_ui_state, save_ui_state
 from history import (
     DELETABLE, DIRECTIONS, FIXED_FIELDS, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop,
-    Arrow, Crash, Delete, Edit, Image, Label, Labels, Move, MoveStop, Sample, SessionStart,
+    Arrow, Calibration, Crash, Delete, Edit, Image, Label, Labels, Move, MoveStop, Sample, SessionStart,
 )
 from pictures import from_file, from_mime, pixmap
-from shapes import arrow_head, arrow_path, blob, image_transform, face_path, length_text, star_path, tip_path, translucent
+from shapes import arrow_head, arrow_path, blob, image_transform, ruler_path, face_path, length_text, star_path, tip_path, translucent
 from timeline import (
-    Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
+    Placed, Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
 )
 from view3d import View3D
 
@@ -97,7 +97,10 @@ BUNDLE_KEY = Qt.UserRole + 1  # on each bundle: its first seq, to keep it open o
 # Intent (2026-12-22): background pictures at the bottom, and "a specific fg scan
 # images layer that is default above sample but below the path and labels".
 LAYERS = ("background images", "sample", "foreground images", "annotations", "crashes", "path",
-          "approaches", "plan", "arrows", "labels")
+          "approaches", "plan", "arrows", "calibrations", "labels")
+# Intent (2026-12-22): "calibrations are by default hidden. in the map layers not checked."
+HIDDEN_AT_FIRST = ("calibrations",)
+CALIBRATION_COLOR = "#6a3d9a"
 IMAGE_LAYERS = {"foreground": "foreground images", "background": "background images"}
 # The layers with an opacity slider, and how opaque they start.
 LAYER_OPACITY = {"background images": 0.6, "foreground images": 1.0, "annotations": 1.0, "sample": 1.0}
@@ -185,6 +188,9 @@ def describe(event, label=None):
         case Arrow():
             text = f" “{event.label}”" if event.label else ""
             return f"arrow{text}: {length_text(event.length_nm)}, pointing {event.angle_deg:g}°"
+        case Calibration():
+            steps = ", ".join(f"{direction} {event.step_nm[direction]:g}" for direction in DIRECTIONS)
+            return f"walker calibration (nm per step): {steps}"
         case Image():
             return (f"image {event.name}: {event.layer}, {length_text(event.width_nm)} × "
                     f"{length_text(event.height_nm)}" + (f", turned {event.rotation_deg:g}°" if event.rotation_deg else ""))
@@ -225,6 +231,41 @@ def emoji_glyph(emoji, x_nm, y_nm, offset_px, tooltip):
     text.setPos(offset_px - size.width() / 2, -size.height() / 2)
     text.setToolTip(tooltip)
     return anchor
+
+
+class CalibrationBadge(QWidget):
+    """A walker calibration's symbol, fixed at the right of the map; a
+    double-click opens it, with its knobs.
+
+    Intent (2026-12-22): "every calibration adds a static symbol to the main panel
+    to the right [...] we can double click the symbol on the right to edit it"."""
+
+    def __init__(self, parent, calibration, on_double_click):
+        super().__init__(parent)
+        self.seq, self.on_double_click = calibration.seq, on_double_click
+        self.text = f"#{calibration.seq}" if calibration.seq >= 0 else "new"
+        self.resize(78, 30)
+        self.setCursor(Qt.PointingHandCursor)
+        steps = "\n".join(f"  {direction}: {calibration.step_nm[direction]:g} nm per step" for direction in DIRECTIONS)
+        self.setToolTip(f"Walker calibration {self.text}\n{steps}\nDouble-click to change it")
+
+    def paintEvent(self, _):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(CALIBRATION_COLOR), 1.2))
+        painter.setBrush(QColor(255, 255, 255, 230))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 6, 6)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(CALIBRATION_COLOR))
+        painter.drawPath(ruler_path().translated(19, self.height() / 2))
+        painter.setPen(QColor(CALIBRATION_COLOR))
+        font = painter.font()
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QRectF(34, 0, self.width() - 38, self.height()), Qt.AlignVCenter, self.text)
+
+    def mouseDoubleClickEvent(self, _):
+        self.on_double_click(self.seq)
 
 
 class ScaleBar(QWidget):
@@ -307,6 +348,7 @@ class MapView(pg.PlotWidget):
         self.preview = None  # (Image event, seq of the image it stands in for, or None)
         self.preview_items = []
         self.preview_hidden = []  # (item, was visible) of the picture or arrow a preview stands in for
+        self.badges = []  # the calibrations' symbols at the right
         self.scale_bar = ScaleBar(self)
 
     def fit(self):
@@ -336,6 +378,7 @@ class MapView(pg.PlotWidget):
             return
         self.scale_bar.move(self.width() - self.scale_bar.width() - 16,
                             self.height() - self.scale_bar.height() - 12)
+        self.place_badges()
         if self.auto_fit:
             self.fit_view()
         self.update_scale_bar()
@@ -360,6 +403,31 @@ class MapView(pg.PlotWidget):
         self.layer_visible[layer] = visible
         for item in self.layer_items[layer]:
             item.setVisible(visible)
+        if layer == "calibrations":
+            for badge in self.badges:
+                badge.setVisible(visible)
+
+    def place_badges(self):
+        """Down the right of the map, from the top."""
+        for k, badge in enumerate(getattr(self, "badges", [])):
+            badge.move(self.width() - badge.width() - 12, 12 + k * (badge.height() + 6))
+
+    def draw_calibrations(self, calibrations):
+        """Intent (2026-12-22): a calibration's map layer: "if active the symbol is
+        shown and a small version of it where the event happened will be
+        displayed". The small one sits left of the point, clear of the tip."""
+        for badge in self.badges:
+            badge.deleteLater()
+        self.badges = [CalibrationBadge(self, calibration, self.on_double_clicked) for calibration in calibrations]
+        for badge in self.badges:
+            badge.setVisible(self.layer_visible["calibrations"])
+        self.place_badges()
+        for calibration in calibrations:
+            glyph = Glyph(ruler_path(18, 7).translated(-24, 0), calibration.x_nm, calibration.y_nm,
+                          CALIBRATION_COLOR, f"Walker calibration #{calibration.seq}: double-click to change it")
+            self.add("calibrations", glyph)
+            if calibration.seq >= 0:
+                self.pickable[calibration.seq] = [glyph]
 
     def set_layer_opacity(self, layer, opacity):
         self.layer_opacity[layer] = opacity
@@ -496,7 +564,7 @@ class MapView(pg.PlotWidget):
         for item in self.pickable.get(replaces, []):
             self.preview_hidden.append((item, item.isVisible()))
             item.setVisible(False)
-        if isinstance(event, Image):
+        if event.type == "image":  # a Placed picture: its own class is underneath
             item = self.image_item(event)
             picture = item.pixmap()
             frame = QGraphicsRectItem(0, 0, picture.width(), picture.height(), item)
@@ -536,6 +604,7 @@ class MapView(pg.PlotWidget):
 
         self.draw_images(state.images)
         self.draw_arrows(state.arrows)
+        self.draw_calibrations(state.calibrations)
         self.draw_clouds(state.approaches)
         for mark in state.marks:
             self.draw_mark(mark)
@@ -941,7 +1010,7 @@ class ImageFields(QWidget):
         grid.addWidget(self.layer_box, 1, 1, 1, 2)
         self.spins = {}
         for row_index, (name, text, unit, low) in enumerate(
-                (("x_nm", "centre x", "nm", -1e9), ("y_nm", "centre y", "nm", -1e9),
+                (("dx_nm", "x from the tip", "nm", -1e9), ("dy_nm", "y from the tip", "nm", -1e9),
                  ("width_nm", "width", "nm", 0.001), ("height_nm", "height", "nm", 0.001),
                  ("rotation_deg", "rotation", "°", -360)), start=2):
             spin = QDoubleSpinBox(minimum=low, maximum=1e9 if unit == "nm" else 360, decimals=1,
@@ -965,7 +1034,7 @@ class ImageFields(QWidget):
         grid.addWidget(self.chain, 4, 2, 2, 1)  # beside width and height
         grid.setColumnStretch(1, 1)
 
-        for name in ("x_nm", "y_nm", "rotation_deg"):
+        for name in ("dx_nm", "dy_nm", "rotation_deg"):
             self.spins[name].valueChanged.connect(self.changed)
         self.spins["width_nm"].valueChanged.connect(self.width_changed)
         self.spins["height_nm"].valueChanged.connect(self.height_changed)
@@ -1097,8 +1166,8 @@ class ArrowFields(QWidget):
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
         self.spins = {}
-        for name, text, unit, low, high in (("x_nm", "points at x", "nm", -1e9, 1e9),
-                                            ("y_nm", "points at y", "nm", -1e9, 1e9),
+        for name, text, unit, low, high in (("dx_nm", "points at x from the tip", "nm", -1e9, 1e9),
+                                            ("dy_nm", "points at y from the tip", "nm", -1e9, 1e9),
                                             ("length_nm", "length", "nm", 0.1, 1e9),
                                             ("width_px", "thickness", "px", 0.5, 30)):
             spin = QDoubleSpinBox(minimum=low, maximum=high, decimals=1, value=values[name], suffix=f" {unit}")
@@ -1153,6 +1222,52 @@ class ArrowFields(QWidget):
         self.on_change(self.values())
 
 
+class CalibrationFields(QWidget):
+    """The step length of the walker in each direction, each with a knob.
+
+    Intent (2026-12-22): "the calibration when double clicked has turning knobs
+    for all 6 calibrations that live update the main panel so pasted images can
+    be visually matched". A knob turns without end: a whole turn clockwise
+    doubles the step, counterclockwise halves it; the box under it takes exact
+    numbers. Every change is passed to on_change."""
+
+    def __init__(self, values, on_change):
+        super().__init__()
+        self.on_change = on_change
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.spins, self.dials, self.last = {}, {}, {}
+        for k, direction in enumerate(DIRECTIONS):  # columns x, y, z; rows + and −
+            cell = QVBoxLayout()
+            cell.addWidget(QLabel(f"<b>{direction}</b>", alignment=Qt.AlignCenter))
+            dial = QDial(minimum=0, maximum=359, wrapping=True, notchesVisible=True)
+            dial.setFixedSize(56, 56)
+            dial.setToolTip(f"Turn to change the step length {direction}: a whole turn doubles or halves it")
+            self.last[direction] = dial.value()
+            dial.valueChanged.connect(lambda value, direction=direction: self.turned(direction, value))
+            spin = QDoubleSpinBox(minimum=0.001, maximum=1e6, decimals=2, value=values["step_nm"][direction],
+                                  suffix=" nm")
+            spin.setToolTip(f"nm per step {direction}")
+            spin.valueChanged.connect(self.changed)
+            cell.addWidget(dial, alignment=Qt.AlignCenter)
+            cell.addWidget(spin)
+            grid.addLayout(cell, k % 2, k // 2)
+            self.dials[direction], self.spins[direction] = dial, spin
+        grid.addWidget(QLabel("<small>nm per step. A whole turn of a knob doubles the step, or halves it "
+                              "the other way; the map follows at once.</small>", wordWrap=True), 2, 0, 1, 3)
+
+    def turned(self, direction, value):
+        turn_deg = (value - self.last[direction] + 180) % 360 - 180  # the short way round
+        self.last[direction] = value
+        self.spins[direction].setValue(self.spins[direction].value() * 2 ** (turn_deg / 360))
+
+    def values(self):
+        return {"step_nm": {direction: spin.value() for direction, spin in self.spins.items()}}
+
+    def changed(self):
+        self.on_change(self.values())
+
+
 class EditDialog(QDialog):
     """All parameters of one event of the timeline.
 
@@ -1172,15 +1287,19 @@ class EditDialog(QDialog):
             # "the edit event for that should also give the same options to replace
             # image (no copy paste here), change position, rotation, width etc."
             image_fields = ImageFields({name: getattr(event, name) for name in names},
-                                       lambda values: preview(Image, values, event.seq), editing=True,
-                                       **(image_options or {}))
+                                       lambda values: preview(Image, values), editing=True, **(image_options or {}))
             self.readers = {name: lambda name=name: image_fields.values()[name] for name in names}
             layout.addWidget(image_fields)
         elif isinstance(event, Arrow):
             arrow_fields = ArrowFields({name: getattr(event, name) for name in names},
-                                       lambda values: preview(Arrow, values, event.seq))
+                                       lambda values: preview(Arrow, values))
             self.readers = {name: lambda name=name: arrow_fields.values()[name] for name in names}
             layout.addWidget(arrow_fields)
+        elif isinstance(event, Calibration):
+            calibration_fields = CalibrationFields({"step_nm": event.step_nm},
+                                                   lambda values: preview(Calibration, values))
+            self.readers = {"step_nm": lambda: calibration_fields.values()["step_nm"]}
+            layout.addWidget(calibration_fields)
         else:
             form = QFormLayout()
             for name in names:
@@ -1210,8 +1329,8 @@ class EditDialog(QDialog):
 
 # What can be added by hand, the first one being the default.
 # Intent (2026-12-22): "make the image (default) and arrow on top of the dropdown".
-ADDABLE = {"image": Image, "arrow": Arrow, "approach stopped": ApproachStop, "approach steps": ApproachSteps,
-           "move": Move, "annotation": Annotate, "crash": Crash}
+ADDABLE = {"image": Image, "arrow": Arrow, "walker calibration": Calibration, "approach stopped": ApproachStop,
+           "approach steps": ApproachSteps, "move": Move, "annotation": Annotate, "crash": Crash}
 
 
 def event_icon(kind):
@@ -1240,6 +1359,9 @@ def event_icon(kind):
         painter.setPen(Qt.NoPen)
         painter.setBrush(Qt.black)
         painter.drawPath(arrow_head(-45, 0.55).translated(8, -8))
+    elif kind is Calibration:  # a ruler
+        painter.setBrush(QColor(CALIBRATION_COLOR))
+        painter.drawPath(ruler_path(20, 9))
     elif kind is ApproachStop:  # the map's black dot
         painter.setBrush(Qt.black)
         painter.drawEllipse(QPointF(0, 0), 5, 5)
@@ -1284,8 +1406,8 @@ class AddEventDialog(QDialog):
         super().__init__(parent, windowTitle="Add an event")
         self.places, self.prepare = places, prepare
         self.image_options = image_options or {}
-        self.picture, self.preview = picture, preview or (lambda kind, values: None)
-        self.image_fields = self.arrow_fields = None
+        self.picture, self.preview_at = picture, preview or (lambda kind, values, before: None)
+        self.image_fields = self.arrow_fields = self.calibration_fields = None
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SetFixedSize)  # as big as the fields shown need
         top = QFormLayout()
@@ -1318,7 +1440,7 @@ class AddEventDialog(QDialog):
             self.picture = tuple(self.image_fields.values()[name] for name in ("name", "image", "image_format"))
         while self.fields_form.rowCount():
             self.fields_form.removeRow(0)
-        self.image_fields = self.arrow_fields = None
+        self.image_fields = self.arrow_fields = self.calibration_fields = None
         self.preview(None, None)
         _, index = self.places[self.place_box.currentText()]
         kind = ADDABLE[self.kind_box.currentText()]
@@ -1335,11 +1457,18 @@ class AddEventDialog(QDialog):
             self.arrow_fields = ArrowFields(self.draft, lambda values: self.preview(Arrow, values))
             self.fields_form.addRow(self.arrow_fields)
             self.arrow_fields.changed()  # it shows on the map at once
+        elif kind is Calibration:
+            self.calibration_fields = CalibrationFields(self.draft, lambda values: self.preview(Calibration, values))
+            self.fields_form.addRow(self.calibration_fields)
         else:
             for name in (f.name for f in fields(self.draft) if f.name not in FIXED_FIELDS):
                 widget, self.readers[name] = field_editor(self.draft, name, getattr(self.draft, name), labels, xy_moves)
                 self.fields_form.addRow(FIELD_TEXTS.get(name, name), widget)
         self.adjustSize()
+
+    def preview(self, kind, values):
+        """Show it on the map where it would go: at the place chosen."""
+        self.preview_at(kind, values, self.places[self.place_box.currentText()][1])
 
     def accept(self):
         if self.image_fields and not self.image_fields.has_picture():
@@ -1357,6 +1486,8 @@ class AddEventDialog(QDialog):
             return Image(**self.image_fields.values(), after_seq=after_seq)
         if self.arrow_fields:
             return Arrow(**self.arrow_fields.values(), after_seq=after_seq)
+        if self.calibration_fields:
+            return Calibration(**self.calibration_fields.values(), after_seq=after_seq)
         values = {name: read() for name, read in self.readers.items()}
         return type(self.draft)(**values, after_seq=after_seq)
 
@@ -1624,6 +1755,11 @@ class MainWindow(QMainWindow):
         simulated = backend.name == "Simulation"
         # before the timeline is made, so that it starts at now
         history.append(SessionStart(step_nm=dict(config["step_nm"]), simulated=simulated))
+        if not any(isinstance(event, Calibration) for event in history.events):
+            # a new history is calibrated as the config says, right at its start
+            history.append(Calibration(step_nm=dict(config["step_nm"])))
+        self.calibration_draft = None  # (Calibration, seq it is an edit of or None, events before it)
+        self.redraw_timer = QTimer(self, singleShot=True, interval=30, timeout=self.refresh)
         self.events = arrange(history.events)  # the timeline as shown and replayed
         self.timeline = Timeline(self.events)
 
@@ -1729,7 +1865,9 @@ class MainWindow(QMainWindow):
         layers = QVBoxLayout(layers_box)
         default = list(reversed(LAYERS))  # top first, as listed
         top_first = merged_layer_order(self.ui_state.get("layers", default), default)
-        hidden = self.ui_state.get("hidden_layers", [])
+        # layers this window has not seen before start as they should, e.g. calibrations hidden
+        seen = self.ui_state.get("layers", [])
+        hidden = self.ui_state.get("hidden_layers", []) + [layer for layer in HIDDEN_AT_FIRST if layer not in seen]
         opacity = dict(LAYER_OPACITY, **self.ui_state.get("layer_opacity", {}))
         self.layer_list = LayerTree(top_first, hidden, opacity, self.layers_changed)
         layers.addWidget(self.layer_list)
@@ -1944,6 +2082,11 @@ class MainWindow(QMainWindow):
     def refresh(self):
         live = self.live_state()
         viewed = self.timeline.state
+        if self.calibration_draft:  # the map and the tip as the calibration being set would have them
+            shown = self.shown_events()
+            _, replaces, before = self.calibration_draft
+            inserted = replaces is None and before < self.timeline.index
+            live, viewed = replay(shown), replay(shown[:self.timeline.index + inserted])
 
         if self.viewing_past():
             self.map.draw(viewed, now=live, plan=path_to(live, viewed))
@@ -2157,7 +2300,8 @@ class MainWindow(QMainWindow):
             accepted = dialog.exec() == QDialog.Accepted
             changes = {"labels": dialog.labels} if dialog.labels != event.labels else {}
         else:
-            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines), preview=self.preview,
+            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines),
+                                preview=lambda kind, values: self.preview(kind, values, index - 1, event.seq),
                                 image_options=self.image_options())
             self.place_below_middle(dialog)
             accepted = dialog.exec() == QDialog.Accepted
@@ -2219,26 +2363,54 @@ class MainWindow(QMainWindow):
         else:
             self.add_event(kind="image", picture=picture)
 
-    def preview(self, kind, values, replaces=None):
-        """Show a picture or arrow being added or edited on the map; None ends it."""
+    def preview(self, kind, values, before=None, replaces=None):
+        """Show a picture, arrow or calibration being added or edited on the map;
+        None ends it. before: how many events of the timeline come before it;
+        replaces: the seq of the event it is an edit of."""
+        if values is None:
+            self.map.preview_event(None)
+            if self.calibration_draft:
+                self.calibration_draft = None
+                self.refresh()
+            return
         try:
-            event = kind(**values) if values else None
+            event = kind(**values)
         except (TypeError, ValueError):  # e.g. while a size is being typed
             return
-        self.map.preview_event(event, replaces)
+        if kind is Calibration:  # everything after it moves: drawn again, a moment later
+            self.calibration_draft = (event, replaces, before)
+            self.redraw_timer.start()
+            return
+        tip_nm = replay(self.events[:before]).xy_nm  # pictures and arrows go from where the tip is there
+        self.map.preview_event(Placed(event, tip_nm[0] + event.dx_nm, tip_nm[1] + event.dy_nm), replaces)
+
+    def shown_events(self):
+        """The timeline as the map shows it: with a calibration being set up."""
+        if not self.calibration_draft:
+            return self.events
+        draft, replaces, before = self.calibration_draft
+        events = list(self.events)
+        if replaces is None:
+            events.insert(before, draft)
+        else:
+            events[before] = replace(events[before], step_nm=draft.step_nm)
+        return events
 
     def prepare_event(self, kind, index):
         """A draft event to add at timeline index, with values that fit there."""
         state = replay(self.events[:index])
+        if kind is Calibration:  # as it is there
+            return {"step_nm": dict(state.step_nm or self.config["step_nm"])}, state.labels, []
         if kind is Arrow:  # pointing up at the middle of the map, a sixth of its width long
             (left, right), (bottom, top) = self.map.getViewBox().viewRange()
-            return ({"x_nm": (left + right) / 2, "y_nm": (bottom + top) / 2, "angle_deg": 90.0,
+            return ({"dx_nm": (left + right) / 2 - state.x_nm, "dy_nm": (bottom + top) / 2 - state.y_nm,
+                     "angle_deg": 90.0,
                      "length_nm": nice_length((right - left) / 6), "color": "#000000", "width_px": 8.0,
                      "label": ""}, state.labels, [])
         if kind is Image:  # no picture yet, so no event: its values
             layer = "foreground"  # Intent (2026-12-22): "default is foreground in all cases"
-            return ({"name": "", "image": "", "image_format": "", "layer": layer, "x_nm": state.x_nm,
-                     "y_nm": state.y_nm, "width_nm": IMAGE_SIZE_nm[layer], "height_nm": IMAGE_SIZE_nm[layer],
+            return ({"name": "", "image": "", "image_format": "", "layer": layer, "dx_nm": 0.0,
+                     "dy_nm": 0.0, "width_nm": IMAGE_SIZE_nm[layer], "height_nm": IMAGE_SIZE_nm[layer],
                      "rotation_deg": 0.0}, state.labels, [])
         moves = [event for event in self.events[:index] if isinstance(event, Move)]
         if kind is ApproachStop:
