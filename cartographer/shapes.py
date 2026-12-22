@@ -77,6 +77,13 @@ def arrow_path(angle_deg):
     return QTransform().rotate(angle_deg).map(head)
 
 
+def arrow_head(angle_deg, scale=1.0):
+    """An arrow head with its tip at (0, 0), pointing at angle_deg (clockwise
+    from +x on screen)."""
+    head = polygon_path([(0, 0), (-17, -8), (-13, 0), (-17, 8)])
+    return QTransform().rotate(angle_deg).scale(scale, scale).map(head)
+
+
 def convex_hull(points):
     points = sorted(set(points))
     if len(points) <= 2:

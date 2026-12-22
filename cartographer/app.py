@@ -46,17 +46,17 @@ from PyQt5.QtWidgets import (
     QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem, QListWidget, QListWidgetItem, QSplitterHandle,
     QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QShortcut,
-    QSpinBox, QSplitter, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QDial, QLayout, QSpinBox, QSplitter, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from backend import NanonisError
 from config import ANNOTATION_SHAPES, UI_STATE_PATH, load_ui_state, save_ui_state
 from history import (
     DELETABLE, DIRECTIONS, FIXED_FIELDS, NSTEPS_MAX, Annotate, ApproachStart, ApproachSteps, ApproachStop,
-    Crash, Delete, Edit, Image, Label, Labels, Move, MoveStop, Sample, SessionStart,
+    Arrow, Crash, Delete, Edit, Image, Label, Labels, Move, MoveStop, Sample, SessionStart,
 )
 from pictures import from_file, from_mime, pixmap
-from shapes import arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
+from shapes import arrow_head, arrow_path, blob, face_path, length_text, star_path, tip_path, translucent
 from timeline import (
     Timeline, arrange, bundle_steps, bundles, label_lookup, path_to, replay, surface_fit,
 )
@@ -97,7 +97,7 @@ BUNDLE_KEY = Qt.UserRole + 1  # on each bundle: its first seq, to keep it open o
 # Intent (2026-12-22): background pictures at the bottom, and "a specific fg scan
 # images layer that is default above sample but below the path and labels".
 LAYERS = ("background images", "sample", "foreground images", "annotations", "crashes", "path",
-          "approaches", "plan", "labels")
+          "approaches", "plan", "arrows", "labels")
 IMAGE_LAYERS = {"foreground": "foreground images", "background": "background images"}
 IMAGE_SIZE_nm = {"foreground": 100.0, "background": 200_000.0}  # a new picture: a scan, a sample photo
 TIP_Z = len(LAYERS)
@@ -121,6 +121,12 @@ def timestamp(event):
 
 def first_line(text):
     return text.strip().splitlines()[0] if text.strip() else ""
+
+
+def nice_length(length_nm):
+    """The 1, 2 or 5 times a power of ten at or below length_nm."""
+    step = 10 ** math.floor(math.log10(length_nm))
+    return next(step * factor for factor in (5, 2, 1) if step * factor <= length_nm)
 
 
 def merged_layer_order(saved, default):
@@ -174,6 +180,9 @@ def describe(event, label=None):
             hidden = [label_text(x) for x in event.labels if x.hidden]
             shown = ", ".join(label_text(x) for x in event.labels if not x.hidden)
             return f"labels: {shown}" + (f"  (hidden: {', '.join(hidden)})" if hidden else "")
+        case Arrow():
+            text = f" “{event.label}”" if event.label else ""
+            return f"arrow{text}: {length_text(event.length_nm)}, pointing {event.angle_deg:g}°"
         case Image():
             return (f"image {event.name}: {event.layer}, {length_text(event.width_nm)} × "
                     f"{length_text(event.height_nm)}" + (f", turned {event.rotation_deg:g}°" if event.rotation_deg else ""))
@@ -259,9 +268,9 @@ class MapView(pg.PlotWidget):
     """The canvas: positions in nm, equal aspect, no axes or grid, a scale bar.
     Items are drawn in layers that can be hidden."""
 
-    def __init__(self, config, on_approach_clicked, on_image_double_clicked):
+    def __init__(self, config, on_approach_clicked, on_double_clicked):
         super().__init__(background="w")
-        self.on_image_double_clicked = on_image_double_clicked
+        self.on_double_clicked = on_double_clicked  # with the seq of a picture or arrow
         self.scene().sigMouseClicked.connect(self.clicked)
         self.colors = config["colors"]
         self.cloud_radius_nm = config["map"]["cloud_radius_nm"]
@@ -289,10 +298,10 @@ class MapView(pg.PlotWidget):
         self.layer_items = {layer: [] for layer in LAYERS}
         self.layer_visible = {layer: True for layer in LAYERS}
         self.layer_order = list(LAYERS)  # bottom to top
-        self.image_items = {}  # seq -> the item drawing that image
+        self.pickable = {}  # seq of a picture or arrow -> the items drawing it
         self.preview = None  # (Image event, seq of the image it stands in for, or None)
         self.preview_items = []
-        self.preview_hidden = None  # (item, was visible) of the image a preview stands in for
+        self.preview_hidden = []  # (item, was visible) of the picture or arrow a preview stands in for
         self.scale_bar = ScaleBar(self)
 
     def fit(self):
@@ -377,54 +386,99 @@ class MapView(pg.PlotWidget):
     def clicked(self, event):
         """Intent (2026-12-22): "when double clicked on the main 2d panel if there is
         a picture under the click (highest layer wins) it opens the edit of that
-        image event (also background images)"."""
+        image event (also background images)". Arrows too."""
         if not event.double() or event.button() != Qt.LeftButton:
             return
-        pictures_by_item = {id(item): seq for seq, item in self.image_items.items()}
+        seq_of = {id(item): seq for seq, items in self.pickable.items() for item in items}
         for item in self.scene().items(event.scenePos()):  # the topmost first
-            if id(item) in pictures_by_item and item.isVisible():
+            if id(item) in seq_of and item.isVisible():
                 event.accept()
-                self.on_image_double_clicked(pictures_by_item[id(item)])
+                self.on_double_clicked(seq_of[id(item)])
                 return
 
     def draw_images(self, images):
-        self.image_items = {}
         for image in images:
             item = self.image_item(image)
             self.add(IMAGE_LAYERS[image.layer], item)
-            self.image_items[image.seq] = item
+            self.pickable[image.seq] = [item]
             if image.layer == "foreground":  # a photo of the whole sample would always zoom out
                 half_nm = math.hypot(image.width_nm, image.height_nm) / 2
                 self.extent.append((image.x_nm, image.y_nm, half_nm))
 
-    def preview_image(self, image, replaces=None):
-        """Show an image being added or edited, with a dashed frame, in its layer;
-        while it stands in for image `replaces`, that one is hidden. None ends it.
+    def arrow_items(self, arrow):
+        """The shaft (in nm), the head (of fixed size on screen) and the label
+        beyond the tail, all in the arrow's color."""
+        color = QColor(arrow.color) if QColor(arrow.color).isValid() else QColor("black")
+        angle = math.radians(arrow.angle_deg)
+        tail_nm = (arrow.x_nm - arrow.length_nm * math.cos(angle), arrow.y_nm - arrow.length_nm * math.sin(angle))
+        line = QPainterPath()
+        line.moveTo(*tail_nm)
+        line.lineTo(arrow.x_nm, arrow.y_nm)
+        shaft = QGraphicsPathItem(line)
+        pen = QPen(color, arrow.width_px)
+        pen.setCosmetic(True)  # as thick on screen at any zoom
+        pen.setCapStyle(Qt.FlatCap)
+        shaft.setPen(pen)
+        # on screen y points down, so the angle is mirrored; the head grows with the line
+        head = Glyph(arrow_head(-arrow.angle_deg, 0.6 + 0.2 * arrow.width_px), arrow.x_nm, arrow.y_nm, color,
+                     outline=None)
+        items = [shaft, head]
+        if arrow.label:
+            away = (-math.cos(angle), math.sin(angle))  # from the head to the tail, on screen
+            label = pg.TextItem(arrow.label, color=color, anchor=(0.5 - 0.7 * away[0], 0.5 - 0.7 * away[1]))
+            font = self.font()
+            font.setBold(True)
+            label.setFont(font)
+            label.setPos(*tail_nm)
+            self.shrinking_labels.append((label, font))
+            items.append(label)
+        for item in items:
+            item.setToolTip(arrow.label or "arrow")
+        return items, tail_nm
+
+    def draw_arrows(self, arrows):
+        """Intent (2026-12-22): "arrow that has angle, length, color, thickness, and
+        a label that can be set"."""
+        for arrow in arrows:
+            items, tail_nm = self.arrow_items(arrow)
+            for item in items:
+                self.add("arrows", item)
+            self.pickable[arrow.seq] = items
+            self.extent += [(arrow.x_nm, arrow.y_nm, 0), (*tail_nm, 0)]
+
+    def preview_event(self, event, replaces=None):
+        """Show a picture or arrow being added or edited, in its layer; while it
+        stands in for event `replaces`, that one is hidden. None ends it.
 
         Intent (2026-12-22): "during editing rotation, position, width, height the
-        image should already appear in the map (respective layer)"."""
+        image should already appear in the map (respective layer)"; an arrow "should
+        also live update when it is created, so the rotation can be nicely set"."""
         for item in self.preview_items:
             self.removeItem(item)
         self.preview_items = []
-        if self.preview_hidden:  # the image stood in for shows again, as it was
-            self.preview_hidden[0].setVisible(self.preview_hidden[1])
-            self.preview_hidden = None
-        self.preview = (image, replaces) if image else None
-        if image is None:
+        for item, visible in self.preview_hidden:  # what was stood in for shows again, as it was
+            item.setVisible(visible)
+        self.preview_hidden = []
+        self.preview = (event, replaces) if event else None
+        if event is None:
             return
-        if replaces in self.image_items:
-            hidden = self.image_items[replaces]
-            self.preview_hidden = (hidden, hidden.isVisible())
-            hidden.setVisible(False)
-        item = self.image_item(image)
-        picture = item.pixmap()
-        frame = QGraphicsRectItem(0, 0, picture.width(), picture.height(), item)
-        pen = QPen(QColor("#d62728"), 2, Qt.DashLine)
-        pen.setCosmetic(True)  # the same on screen however the picture is stretched
-        frame.setPen(pen)
-        item.setZValue(self.layer_order.index(IMAGE_LAYERS[image.layer]))
-        self.addItem(item, ignoreBounds=True)
-        self.preview_items = [item]
+        for item in self.pickable.get(replaces, []):
+            self.preview_hidden.append((item, item.isVisible()))
+            item.setVisible(False)
+        if isinstance(event, Image):
+            item = self.image_item(event)
+            picture = item.pixmap()
+            frame = QGraphicsRectItem(0, 0, picture.width(), picture.height(), item)
+            pen = QPen(QColor("#d62728"), 2, Qt.DashLine)
+            pen.setCosmetic(True)  # the same on screen however the picture is stretched
+            frame.setPen(pen)
+            items, layer = [item], IMAGE_LAYERS[event.layer]
+        else:
+            items, layer = self.arrow_items(event)[0], "arrows"
+        for item in items:
+            item.setZValue(self.layer_order.index(layer))
+            self.addItem(item, ignoreBounds=True)
+        self.preview_items = items
 
     def set_annotation_shape(self, shape):
         """Intent (2026-12-21): "a dropdown that selects between circle and square
@@ -439,13 +493,16 @@ class MapView(pg.PlotWidget):
         self.drawn = (state, now, plan)
         self.label = label_lookup(state)  # the labels of the state drawn, so looking back shows the old ones
         self.clear()
-        self.preview_items, self.preview_hidden = [], None  # cleared with the rest; drawn again below
+        self.preview_items, self.preview_hidden = [], []  # cleared with the rest; drawn again below
+        self.pickable = {}
+        self.shrinking_labels = []
         self.layer_items = {layer: [] for layer in LAYERS}
         self.extent = [(state.x_nm, state.y_nm, 0)]
         self.glyph_slots = {}  # glyphs already placed next to a point
         labels = []  # (x_nm, y_nm, text, color, shrinks when zoomed out), placed together at the end
 
         self.draw_images(state.images)
+        self.draw_arrows(state.arrows)
         self.draw_clouds(state.approaches)
         for mark in state.marks:
             self.draw_mark(mark)
@@ -463,7 +520,7 @@ class MapView(pg.PlotWidget):
         labels.append((state.x_nm, state.y_nm, "tip" if now is None else "then", self.colors["tip"], False))
         self.draw_labels(labels)
         if self.preview:
-            self.preview_image(*self.preview)
+            self.preview_event(*self.preview)
         if self.auto_fit:
             self.fit_view()
         self.update_label_size(force=True)
@@ -628,7 +685,6 @@ class MapView(pg.PlotWidget):
                 at_point.setdefault((round(x_nm), round(y_nm)), []).append((x_nm, y_nm, text, color, shrinks))
         font = self.font()
         font.setBold(True)
-        self.shrinking_labels = []
         for group in at_point.values():
             for k, (x_nm, y_nm, text, color, shrinks) in enumerate(group):
                 angle = -math.pi / 2 + 2 * math.pi * k / len(group)
@@ -970,6 +1026,79 @@ class ImageFields(QWidget):
             self.set_picture(picture)
 
 
+class ArrowFields(QWidget):
+    """Where an arrow points, from which direction and how far, its color,
+    thickness and label. Every change is passed to on_change, so the map shows
+    the arrow as it will be.
+
+    Intent (2026-12-22): "arrow that has angle, length, color, thickness, and a
+    label that can be set. default color black, no annotation, pointing towards top
+    of screen. it should also live update when it is created, so the rotation can
+    be nicely set." The dial turns with the arrow: its pointer points the same way."""
+
+    def __init__(self, values, on_change):
+        super().__init__()
+        self.on_change = on_change
+        self.color = values["color"]
+        form = QFormLayout(self)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.spins = {}
+        for name, text, unit, low, high in (("x_nm", "points at x", "nm", -1e9, 1e9),
+                                            ("y_nm", "points at y", "nm", -1e9, 1e9),
+                                            ("length_nm", "length", "nm", 0.1, 1e9),
+                                            ("width_px", "thickness", "px", 0.5, 30)):
+            spin = QDoubleSpinBox(minimum=low, maximum=high, decimals=1, value=values[name], suffix=f" {unit}")
+            spin.valueChanged.connect(self.changed)
+            form.addRow(text, spin)
+            self.spins[name] = spin
+
+        self.angle_spin = QDoubleSpinBox(minimum=0, maximum=360, decimals=1, wrapping=True, suffix=" °",
+                                         value=values["angle_deg"] % 360)
+        self.angle_spin.setToolTip("Direction it points: counterclockwise from x+, 90° is up")
+        self.dial = QDial(minimum=0, maximum=359, wrapping=True, notchesVisible=True)
+        self.dial.setFixedSize(64, 64)
+        self.dial.setToolTip("Turn to point the arrow")
+        self.dial.setValue(self.dial_value(self.angle_spin.value()))
+        self.dial.valueChanged.connect(lambda value: self.angle_spin.setValue((270 - value) % 360))
+        self.angle_spin.valueChanged.connect(self.angle_changed)
+        form.insertRow(2, "direction", self.angle_spin)
+        form.insertRow(3, "", self.dial)
+
+        self.color_button = QPushButton(clicked=self.pick_color)
+        LabelsDialog.show_color(self.color_button, self.color)
+        form.addRow("color", self.color_button)
+        self.label_edit = QLineEdit(values["label"], placeholderText="none")
+        self.label_edit.textChanged.connect(self.changed)
+        form.addRow("label", self.label_edit)
+
+    @staticmethod
+    def dial_value(angle_deg):
+        """A dial's 0 is at its bottom and grows clockwise; the angle starts at x+
+        and grows counterclockwise. This way the dial's pointer shows the direction."""
+        return round(270 - angle_deg) % 360
+
+    def angle_changed(self, angle_deg):
+        if self.dial.value() != self.dial_value(angle_deg):
+            self.dial.blockSignals(True)
+            self.dial.setValue(self.dial_value(angle_deg))
+            self.dial.blockSignals(False)
+        self.changed()
+
+    def pick_color(self):
+        color = QColorDialog.getColor(QColor(self.color), self, "Arrow color")
+        if color.isValid():
+            self.color = color.name()
+            LabelsDialog.show_color(self.color_button, self.color)
+            self.changed()
+
+    def values(self):
+        values = {name: spin.value() for name, spin in self.spins.items()}
+        return dict(values, angle_deg=self.angle_spin.value(), color=self.color, label=self.label_edit.text().strip())
+
+    def changed(self):
+        self.on_change(self.values())
+
+
 class EditDialog(QDialog):
     """All parameters of one event of the timeline.
 
@@ -982,15 +1111,22 @@ class EditDialog(QDialog):
         self.event = event
         self.readers = {}  # field name -> function giving the value in the dialog
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SetFixedSize)  # as big as the fields shown need
         layout.addWidget(QLabel(f"<b>#{event.seq}</b> {timestamp(event)}: {describe(event)}"))
         names = [f.name for f in fields(event) if f.name not in FIXED_FIELDS]
         if isinstance(event, Image):
             # "the edit event for that should also give the same options to replace
             # image (no copy paste here), change position, rotation, width etc."
             image_fields = ImageFields({name: getattr(event, name) for name in names},
-                                       lambda values: preview(values, event.seq), editing=True, **(image_options or {}))
+                                       lambda values: preview(Image, values, event.seq), editing=True,
+                                       **(image_options or {}))
             self.readers = {name: lambda name=name: image_fields.values()[name] for name in names}
             layout.addWidget(image_fields)
+        elif isinstance(event, Arrow):
+            arrow_fields = ArrowFields({name: getattr(event, name) for name in names},
+                                       lambda values: preview(Arrow, values, event.seq))
+            self.readers = {name: lambda name=name: arrow_fields.values()[name] for name in names}
+            layout.addWidget(arrow_fields)
         else:
             form = QFormLayout()
             for name in names:
@@ -1020,7 +1156,7 @@ class EditDialog(QDialog):
 
 # What can be added by hand, the first one being the default.
 ADDABLE = {"approach stopped": ApproachStop, "approach steps": ApproachSteps, "move": Move,
-           "annotation": Annotate, "crash": Crash, "image": Image}
+           "annotation": Annotate, "crash": Crash, "image": Image, "arrow": Arrow}
 
 
 class AddEventDialog(QDialog):
@@ -1039,9 +1175,10 @@ class AddEventDialog(QDialog):
         super().__init__(parent, windowTitle="Add an event")
         self.places, self.prepare = places, prepare
         self.image_options = image_options or {}
-        self.picture, self.preview = picture, preview or (lambda values: None)
-        self.image_fields = None
+        self.picture, self.preview = picture, preview or (lambda kind, values: None)
+        self.image_fields = self.arrow_fields = None
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SetFixedSize)  # as big as the fields shown need
         top = QFormLayout()
         self.place_box = QComboBox()
         self.place_box.addItems(places)
@@ -1070,8 +1207,8 @@ class AddEventDialog(QDialog):
             self.picture = tuple(self.image_fields.values()[name] for name in ("name", "image", "image_format"))
         while self.fields_form.rowCount():
             self.fields_form.removeRow(0)
-        self.image_fields = None
-        self.preview(None)
+        self.image_fields = self.arrow_fields = None
+        self.preview(None, None)
         _, index = self.places[self.place_box.currentText()]
         kind = ADDABLE[self.kind_box.currentText()]
         self.draft, labels, xy_moves = self.prepare(kind, index)
@@ -1079,10 +1216,14 @@ class AddEventDialog(QDialog):
         self.fields_box.setTitle(self.kind_box.currentText())
         self.readers = {}
         if kind is Image:
-            self.image_fields = ImageFields(self.draft, self.preview, **self.image_options)
+            self.image_fields = ImageFields(self.draft, lambda values: self.preview(Image, values), **self.image_options)
             self.fields_form.addRow(self.image_fields)
             if self.picture:
                 self.image_fields.set_picture(self.picture)
+        elif kind is Arrow:
+            self.arrow_fields = ArrowFields(self.draft, lambda values: self.preview(Arrow, values))
+            self.fields_form.addRow(self.arrow_fields)
+            self.arrow_fields.changed()  # it shows on the map at once
         else:
             for name in (f.name for f in fields(self.draft) if f.name not in FIXED_FIELDS):
                 widget, self.readers[name] = field_editor(self.draft, name, getattr(self.draft, name), labels, xy_moves)
@@ -1096,13 +1237,15 @@ class AddEventDialog(QDialog):
         super().accept()
 
     def done(self, result):
-        self.preview(None)  # the image is drawn for real once it is recorded
+        self.preview(None, None)  # it is drawn for real once it is recorded
         super().done(result)
 
     def new_event(self):
         after_seq, _ = self.places[self.place_box.currentText()]
         if self.image_fields:
             return Image(**self.image_fields.values(), after_seq=after_seq)
+        if self.arrow_fields:
+            return Arrow(**self.arrow_fields.values(), after_seq=after_seq)
         values = {name: read() for name, read in self.readers.items()}
         return type(self.draft)(**values, after_seq=after_seq)
 
@@ -1312,7 +1455,7 @@ class MainWindow(QMainWindow):
         self.events = arrange(history.events)  # the timeline as shown and replayed
         self.timeline = Timeline(self.events)
 
-        self.map = MapView(config, on_approach_clicked=self.view_seq, on_image_double_clicked=self.edit_seq)
+        self.map = MapView(config, on_approach_clicked=self.view_seq, on_double_clicked=self.edit_seq)
         self.view3d = View3D(config)
         self.events_tree = QTreeWidget(headerHidden=True, uniformRowHeights=True)
         self.events_tree.currentItemChanged.connect(
@@ -1836,10 +1979,10 @@ class MainWindow(QMainWindow):
             accepted = dialog.exec() == QDialog.Accepted
             changes = {"labels": dialog.labels} if dialog.labels != event.labels else {}
         else:
-            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines), preview=self.preview_image,
+            dialog = EditDialog(self, event, before.labels, sorted(before.move_lines), preview=self.preview,
                                 image_options=self.image_options())
             accepted = dialog.exec() == QDialog.Accepted
-            self.preview_image(None)
+            self.preview(None, None)
             changes = dialog.changes()
         if accepted and changes and self.record(Edit(target_seq=event.seq, changes=changes)) is not None:
             self.view(index if stay is None else stay)
@@ -1859,9 +2002,9 @@ class MainWindow(QMainWindow):
             places["before selected"] = (self.events[index - 2].seq, index - 1)
         places["at the end"] = (self.events[-1].seq, len(self.events))
         dialog = AddEventDialog(self, places, self.prepare_event, kind, picture,
-                                preview=lambda values: self.preview_image(values), image_options=self.image_options())
+                                preview=self.preview, image_options=self.image_options())
         accepted = dialog.exec() == QDialog.Accepted
-        self.preview_image(None)
+        self.preview(None, None)
         if accepted:
             try:
                 event = dialog.new_event()
@@ -1882,17 +2025,22 @@ class MainWindow(QMainWindow):
         else:
             self.add_event(kind="image", picture=picture)
 
-    def preview_image(self, values, replaces=None):
-        """Show an image being added or edited on the map; None ends it."""
+    def preview(self, kind, values, replaces=None):
+        """Show a picture or arrow being added or edited on the map; None ends it."""
         try:
-            image = Image(**values) if values else None
+            event = kind(**values) if values else None
         except (TypeError, ValueError):  # e.g. while a size is being typed
             return
-        self.map.preview_image(image, replaces)
+        self.map.preview_event(event, replaces)
 
     def prepare_event(self, kind, index):
         """A draft event to add at timeline index, with values that fit there."""
         state = replay(self.events[:index])
+        if kind is Arrow:  # pointing up at the middle of the map, a sixth of its width long
+            (left, right), (bottom, top) = self.map.getViewBox().viewRange()
+            return ({"x_nm": (left + right) / 2, "y_nm": (bottom + top) / 2, "angle_deg": 90.0,
+                     "length_nm": nice_length((right - left) / 6), "color": "#000000", "width_px": 2.0,
+                     "label": ""}, state.labels, [])
         if kind is Image:  # no picture yet, so no event: its values
             layer = "foreground"  # Intent (2026-12-22): "default is foreground in all cases"
             return ({"name": "", "image": "", "image_format": "", "layer": layer, "x_nm": state.x_nm,

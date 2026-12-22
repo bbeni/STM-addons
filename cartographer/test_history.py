@@ -9,7 +9,7 @@ import numpy as np
 from config import DEFAULT_CONFIG, load_config
 from history import (
     DEFAULT_LABELS, FORMAT_VERSION, Annotate, ApproachStart, ApproachSteps, ApproachStop, Crash,
-    Delete, Edit, HistoryError, HistoryFile, Image, Label, Labels, Move, MoveStop, Sample,
+    Arrow, Delete, Edit, HistoryError, HistoryFile, Image, Label, Labels, Move, MoveStop, Sample,
     SessionStart, default_labels, read_history,
 )
 from timeline import (
@@ -549,6 +549,43 @@ class ImageTest(TempDirTest):
         not_a_picture.write_text("hello")
         with self.assertRaisesRegex(ValueError, "not a picture"):
             from_file(not_a_picture)
+
+
+class ArrowTest(TempDirTest):
+    """Intent (2026-12-22): "arrow that has angle, length, color, thickness, and a
+    label that can be set. default color black, no annotation, pointing towards
+    top of screen", in the history like any remark."""
+
+    def test_defaults(self):
+        arrow = Arrow(x_nm=1.0, y_nm=2.0)
+        self.assertEqual((arrow.angle_deg, arrow.color, arrow.label), (90.0, "#000000", ""))
+
+    def test_round_trip_state_edit_delete(self):
+        history = HistoryFile(self.path)
+        history.append(SessionStart(step_nm=STEP_NM))
+        history.append(Arrow(x_nm=10.0, y_nm=20.0, length_nm=300.0, color="#d62728", width_px=3.0, label="step edge"))
+        self.assertEqual(read_history(self.path), history.events)
+        history.append(Edit(target_seq=1, changes={"angle_deg": 45.0}))
+        arrow, = replay(arrange(history.events)).arrows
+        self.assertEqual((arrow.angle_deg, arrow.label), (45.0, "step edge"))
+        history.append(Delete(target_seq=1))
+        self.assertEqual(replay(arrange(history.events)).arrows, [])
+
+    def test_checked(self):
+        for changes in ({"length_nm": 0.0}, {"width_px": -1.0}):
+            with self.assertRaises(ValueError):
+                Arrow(x_nm=0.0, y_nm=0.0, **changes)
+
+    def test_head_tip_at_the_point(self):
+        from shapes import arrow_head
+        head = arrow_head(-90.0, 2.0)  # pointing up on screen
+        bounds = head.boundingRect()
+        self.assertAlmostEqual(bounds.top(), 0.0)  # the tip is the topmost point
+        self.assertGreater(bounds.bottom(), 30)
+
+    def test_default_length_is_round(self):
+        from app import nice_length
+        self.assertEqual([nice_length(v) for v in (0.7, 3.4, 26.0, 999.0, 1500.0)], [0.5, 2, 20, 500, 1000])
 
 
 class LayerOrderTest(unittest.TestCase):

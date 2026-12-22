@@ -15,7 +15,8 @@ they skip the numbers taken out. Before the file is replaced, the result is
 checked, and the original is kept next to it as <name>.v4-backup.
 
 Works on the JSON objects, so it does not depend on today's event classes.
-Version 6 only added image: a version 5 file is upgraded by its header alone.
+Versions 6 and 7 only added image and arrow: from version 5 on, a file is
+upgraded by its header alone.
 """
 
 import json

@@ -47,6 +47,10 @@ Version 6 (prompt, 2026-12-22): "adding background pictures that can be
 positioned, stretched, rotated (around their center). adding foreground
 pictures [...] when you press add there will be an event image". The picture
 itself is in the event (base64), so the file alone still holds everything.
+
+Version 7 (prompt, 2026-12-22): "arrow that has angle, length, color, thickness,
+and a label that can be set. default color black, no annotation, pointing
+towards top of screen."
 """
 
 import json
@@ -56,12 +60,12 @@ from datetime import datetime
 from pathlib import Path
 
 FORMAT_NAME = "cartographer-history"
-FORMAT_VERSION = 6
+FORMAT_VERSION = 7
 # Versions 1 to 4 each only added to the one before (1 lacks delete and
 # after_seq, 2 labels, 3 edit and the on_sample of approach_start). Version 5
 # moves on_sample onto approach_stop; migration.py converts older files.
-# Version 6 only adds image.
-READABLE_VERSIONS = (1, 2, 3, 4, 5, 6)
+# Versions 6 and 7 only add image and arrow.
+READABLE_VERSIONS = (1, 2, 3, 4, 5, 6, 7)
 IMAGE_LAYERS = ("foreground", "background")
 
 DIRECTIONS = ("x+", "x-", "y+", "y-", "z+", "z-")
@@ -261,6 +265,26 @@ class Image(Event):
 
 
 @dataclass
+class Arrow(Event):
+    """An arrow on the map pointing at x_nm, y_nm, from length_nm away, in the
+    direction angle_deg (counterclockwise from x+: 90 points up). width_px is
+    its thickness on screen; label is written at its tail."""
+
+    type = "arrow"
+    x_nm: float
+    y_nm: float
+    angle_deg: float = 90.0
+    length_nm: float = 500.0
+    color: str = "#000000"
+    width_px: float = 2.0
+    label: str = ""
+
+    def __post_init__(self):
+        if self.length_nm <= 0 or self.width_px <= 0:
+            raise ValueError("an arrow needs a positive length and thickness")
+
+
+@dataclass
 class Edit(Event):
     """Changes fields of event target_seq, e.g. a wrongly estimated stop or a
     calibration found to be off: changes maps field names to new values. The
@@ -282,14 +306,14 @@ class Delete(Event):
 
 EVENT_TYPES = {cls.type: cls for cls in (
     Sample, SessionStart, Move, MoveStop, ApproachStart, ApproachStop,
-    ApproachSteps, Annotate, Crash, Labels, Image, Edit, Delete,
+    ApproachSteps, Annotate, Crash, Labels, Image, Arrow, Edit, Delete,
 )}
 
 # Remarks can be deleted. What the motors did cannot, as recorded; but events
 # added by hand (they have after_seq) can be deleted again, whatever they are.
-DELETABLE = (Annotate, Crash, ApproachSteps, Image)
+DELETABLE = (Annotate, Crash, ApproachSteps, Image, Arrow)
 # Intent (2026-12-21): "add event feature to manually modify timeline".
-INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps, Image)
+INSERTABLE = (Annotate, Crash, Move, ApproachStop, ApproachSteps, Image, Arrow)
 # Every event of the timeline can be edited, but not when or where it happened.
 FIXED_FIELDS = ("seq", "time", "after_seq")
 
